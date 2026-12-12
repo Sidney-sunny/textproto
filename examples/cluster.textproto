@@ -1,0 +1,10 @@
+# Frontend and canary
+server {
+  host: "gateway"
+  port: 8080
+}
+server {
+  host: "canary"  # staging only
+  port: 8081
+}
+labels: ["local", "dev"]

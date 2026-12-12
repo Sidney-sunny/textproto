@@ -1,0 +1,5 @@
+{
+  "server[1].port": "9443",
+  "server[1].host": "\"staging\"",
+  "labels[1]": "\"qa\""
+}

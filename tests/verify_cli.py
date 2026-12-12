@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import subprocess
 import tempfile
 
@@ -59,6 +60,36 @@ with tempfile.TemporaryDirectory(prefix="textproto-") as temp:
     assert "OK" in run("check", path)
     assert run("set", path, "package", "a b:true", fail=True) == ""
     assert run("set", path, "missing", "1", fail=True) == ""
+    source = """# 🔧 keep this comment
+name: "app.proto" dependency: "a.proto" dependency: "b.proto"
+message_type { name:"A" field { name:"foo" number:1 type:TYPE_INT32 } }
+message_type { name:"B"
+ field { name:"name" number:1 type:TYPE_STRING }
+ field { name:"id" number:2 type:TYPE_INT64 } # 留下注释
+}
+""".replace("\n", "\r\n")
+    path.write_bytes(source.encode())
+    expected = read_message(source)
+    target = "message_type[1].field[1].number"
+    rows = json.loads(run("fields", path))
+    assert len({row["path"] for row in rows}) == len(rows) == 14
+    assert next(row for row in rows if row["path"] == target) == dict(path=target, literal="2", line=6)
+    assert run("get", path, target).strip() == "2"
+    assert run("get", path, "dependency", fail=True) == ""
+    assert run("set", path, "message_type.field.name", "bad", fail=True) == ""
+    patch = path.with_suffix(".json")
+    patch.write_text(json.dumps({target: "7", "dependency[0]": '"other.proto"'}), encoding="utf-8")
+    updated = run("set-many", path, patch)
+    assert updated == source.replace("number:2", "number:7").replace('"a.proto"', '"other.proto"')
+    expected.message_type[1].field[1].number = 7
+    expected.dependency[0] = "other.proto"
+    assert read_message(updated) == expected
+    assert read_message(process("txtpbfmt", data=updated.encode()).decode()) == expected
+    for bad in ['{"name":"1","name":"2"}', '{}', '{"name":false}', '[]',
+                '{"name":"1","dependency[3]":"5"}', '{"name":"1 extra:true"}']:
+        patch.write_text(bad, encoding="utf-8")
+        assert run("set-many", path, patch, fail=True) == ""
+    assert path.read_bytes() == source.encode()
     path.write_bytes(b"message_type: {name: 'oops'")
     assert run("fmt", path, fail=True) == ""
 print("PASS: the official Protobuf parser reads the original, txtpbfmt and our output identically.")
