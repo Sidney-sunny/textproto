@@ -4,6 +4,10 @@ package "Sidney-sunny/textproto"
 // Values
 pub fn format(String) -> String raise
 
+pub fn set_scalar(String, String, String) -> String raise
+
+pub fn set_string(String, String, String) -> String raise
+
 // Errors
 
 // Types and methods
