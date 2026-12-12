@@ -178,7 +178,12 @@ fn Parser::value(
     self.lines.push(indent + lead + "[")
     self.comments(indent + "  ", true)
     let mut index = 0
+    let messages = self.next_text() == "{" || self.next_text() == "<"
     while self.next_text() != "]" {
+      let item_message = self.next_text() == "{" || self.next_text() == "<"
+      guard item_message == messages else {
+        fail("a list cannot mix messages and scalars")
+      }
       self.value("", "\{path}[\{index}]", depth + 1, true)
       index += 1
       let comma = self.more(",")
@@ -188,6 +193,9 @@ fn Parser::value(
       self.comments(indent + "  ", true)
       if !comma {
         break
+      }
+      guard self.next_text() != "]" else {
+        fail("trailing comma inside a list")
       }
     }
     guard self.more("]") else {
@@ -219,7 +227,17 @@ fn Parser::fields(
     let colon = self.more(":")
     self.comments(indent, false)
     let message = self.next_text() == "{" || self.next_text() == "<"
-    guard message || colon else { fail("expected ':' after \{path}") }
+    let mut lookahead = self.cursor + 1
+    while lookahead < self.tokens.length() &&
+          self.tokens[lookahead].kind is Comment {
+      lookahead += 1
+    }
+    let messages = self.next_text() == "[" &&
+      lookahead < self.tokens.length() &&
+      ["{", "<", "]"].contains(self.tokens[lookahead].text)
+    guard message || colon || messages else {
+      fail("expected ':' after \{path}")
+    }
     self.value(name + (if message { " " } else { ": " }), path, depth, false)
     if !self.more(",") {
       ignore(self.more(";"))

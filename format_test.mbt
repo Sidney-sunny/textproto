@@ -28,3 +28,13 @@ test "reject incomplete or malformed input" {
     assert_true((Some(@textproto.format(text)) catch { _ => None }) is None)
   }
 }
+
+///|
+test "message lists allow an omitted colon, scalar lists require one" {
+  let fields = @textproto.format("nodes [ { id: 1 }, < id: 2 > ]")
+  assert_eq(@textproto.format(fields), fields)
+  for
+    input in ["ids [1,2]", "ids: [1,]", "ids: [1, {id: 2}]", "ids: [{}, false]"] {
+    assert_true((Some(@textproto.format(input)) catch { _ => None }) is None)
+  }
+}
