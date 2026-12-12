@@ -1,9 +1,45 @@
 ///|
+/// A shared sibling counter is complete after the enclosing message was parsed.
+/// An earlier sibling can then acquire [0] without re-scanning the file.
+priv enum FieldPath {
+  Root
+  Key(FieldPath, String, Int32, Map[String, Int32])
+  Index(FieldPath, Int32)
+}
+
+///|
+fn FieldPath::render(self : FieldPath) -> String {
+  match self {
+    Root => ""
+    Index(parent, i) => parent.render() + "[\{i}]"
+    Key(parent, name, ordinal, siblings) => {
+      let prefix = match parent {
+        Root => ""
+        _ => parent.render() + "."
+      }
+      if siblings[name] > 1 {
+        prefix + name + "[\{ordinal}]"
+      } else {
+        prefix + name
+      }
+    }
+  }
+}
+
+///|
+priv struct Span {
+  path : FieldPath
+  line : Int32
+  start : Int32
+  end : Int32
+}
+
+///|
 priv struct Parser {
   tokens : Array[Token]
   mut cursor : Int32
   lines : Array[String]
-  scalars : Array[(String, Int32, Int32)]
+  scalars : Array[Span]
 }
 
 ///|
@@ -113,7 +149,7 @@ fn bare_scalar(word : String) -> Bool {
 }
 
 ///|
-fn Parser::scalar(self : Parser, path : String) -> String raise {
+fn Parser::scalar(self : Parser, path : FieldPath) -> String raise {
   let token = self.take()
   let mut value = token.text
   match token.kind {
@@ -132,7 +168,12 @@ fn Parser::scalar(self : Parser, path : String) -> String raise {
     }
     _ => fail("line \{token.line}: expected a scalar")
   }
-  self.scalars.push((path, token.start, self.tokens[self.cursor - 1].end))
+  self.scalars.push(Span::{
+    path,
+    line: token.line,
+    start: token.start,
+    end: self.tokens[self.cursor - 1].end,
+  })
   value
 }
 
@@ -156,7 +197,7 @@ fn Parser::field_name(self : Parser) -> String raise {
 fn Parser::value(
   self : Parser,
   lead : String,
-  path : String,
+  path : FieldPath,
   depth : Int32,
   in_list : Bool,
 ) -> Unit raise {
@@ -184,7 +225,7 @@ fn Parser::value(
       guard item_message == messages else {
         fail("a list cannot mix messages and scalars")
       }
-      self.value("", "\{path}[\{index}]", depth + 1, true)
+      self.value("", Index(path, index), depth + 1, true)
       index += 1
       let comma = self.more(",")
       if comma {
@@ -199,7 +240,7 @@ fn Parser::value(
       }
     }
     guard self.more("]") else {
-      fail("expected a comma or closing bracket in \{path}")
+      fail("expected a comma or closing bracket in \{path.render()}")
     }
     self.lines.push(indent + "]")
   } else {
@@ -212,9 +253,10 @@ fn Parser::value(
 fn Parser::fields(
   self : Parser,
   depth : Int32,
-  parent : String,
+  parent : FieldPath,
   end : String,
 ) -> Unit raise {
+  let siblings = Map([])
   let indent = "  ".repeat(depth)
   self.comments(indent, false)
   while self.next_text() != end {
@@ -222,7 +264,9 @@ fn Parser::fields(
       fail("missing closing \{end}")
     }
     let name = self.field_name()
-    let path = if parent == "" { name } else { parent + "." + name }
+    let occurrence = siblings.get(name).unwrap_or(0)
+    siblings[name] = occurrence + 1
+    let path = FieldPath::Key(parent, name, occurrence, siblings)
     self.comments(indent, false)
     let colon = self.more(":")
     self.comments(indent, false)
@@ -236,7 +280,7 @@ fn Parser::fields(
       lookahead < self.tokens.length() &&
       ["{", "<", "]"].contains(self.tokens[lookahead].text)
     guard message || colon || messages else {
-      fail("expected ':' after \{path}")
+      fail("expected ':' after \{path.render()}")
     }
     self.value(name + (if message { " " } else { ": " }), path, depth, false)
     if !self.more(",") {
@@ -252,7 +296,7 @@ fn Parser::fields(
 ///|
 fn parse_tokens(input : Array[Char]) -> Parser raise {
   let p = Parser::{ tokens: lex(input), cursor: 0, lines: [], scalars: [], }
-  p.fields(0, "", "")
+  p.fields(0, Root, "")
   p
 }
 

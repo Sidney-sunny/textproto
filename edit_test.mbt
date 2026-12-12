@@ -37,3 +37,57 @@ test "reject ambiguous edits and multiple values" {
     )
   }
 }
+
+///|
+test "occurrences address parent messages before selecting a nested scalar" {
+  let source = "# 🧪\r\nserver{host:'a'} server{port:4 port:5} server{}\r\n"
+  let details = @textproto.fields(source)
+  assert_eq(
+    details.map(fn(f) { f.path }).join(","),
+    "server[0].host,server[1].port[0],server[1].port[1]",
+  )
+  assert_eq(details[0].line, 2)
+  assert_eq(details[0].literal, "'a'")
+  assert_eq(@textproto.get_scalar(source, "server[1].port[1]"), "5")
+  assert_eq(
+    @textproto.set_scalar(source, "server[1].port[0]", "99"),
+    source.replace(old="port:4", new="port:99"),
+  )
+  for
+    field in [
+      "server.host", "server[1].port", "server[2].port", "server[0].port",
+    ] {
+    assert_true(
+      (Some(@textproto.get_scalar(source, field)) catch { _ => None }) is None,
+    )
+  }
+}
+
+///|
+test "occurrences, list indexes and extension names compose" {
+  let text = "[pkg.key] { row: [{x: 1}, {x: 2}] row: {x: 3} } name:'📝'  'test'"
+  assert_eq(@textproto.get_scalar(text, "[pkg.key].row[0][1].x"), "2")
+  assert_eq(@textproto.get_scalar(text, "[pkg.key].row[1].x"), "3")
+  assert_eq(@textproto.get_scalar(text, "name"), "'📝'  'test'")
+}
+
+///|
+test "multi-edit validates everything and does not mutate the patch" {
+  let text = "x: 1 # payload\r\nx: 2  y: -0.5"
+  let updates = Map([("y", "1e4"), ("x[0]", "3000")])
+  assert_eq(
+    @textproto.set_many(text, updates),
+    "x: 3000 # payload\r\nx: 2  y: 1e4",
+  )
+  assert_eq(updates.length(), 2)
+  for
+    patch in [
+      Map([]),
+      Map([("x[0]", "5"), ("x", "4")]),
+      Map([("x[0]", "5"), ("y", "3 z: false")]),
+    ] {
+    assert_true(
+      (Some(@textproto.set_many(text, patch)) catch { _ => None }) is None,
+    )
+  }
+}

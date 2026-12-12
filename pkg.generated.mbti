@@ -1,8 +1,18 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "Sidney-sunny/textproto"
 
+import {
+  "moonbitlang/core/json",
+}
+
 // Values
+pub fn fields(String) -> Array[Field] raise
+
 pub fn format(String) -> String raise
+
+pub fn get_scalar(String, String) -> String raise
+
+pub fn set_many(String, Map[String, String]) -> String raise
 
 pub fn set_scalar(String, String, String) -> String raise
 
@@ -11,6 +21,12 @@ pub fn set_string(String, String, String) -> String raise
 // Errors
 
 // Types and methods
+#derive(@json.ToJson)
+pub struct Field {
+  path : String
+  literal : String
+  line : Int32
+}
 
 // Type aliases
 
