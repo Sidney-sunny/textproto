@@ -1,0 +1,30 @@
+///|
+test "nested messages, angle brackets and ordered repeated fields" {
+  let text = "# box\nname:'x # 1' # original\nbox:< w:2; h:4.0e-3 >\nitem:ON item:OFF"
+  let formatted = @textproto.format(text)
+  assert_eq(
+    formatted, "# box\nname: 'x # 1'  # original\nbox {\n  w: 2\n  h: 4.0e-3\n}\nitem: ON\nitem: OFF\n",
+  )
+  assert_eq(@textproto.format(formatted), formatted)
+}
+
+///|
+test "lists, extension fields and formatting escape hatch" {
+  let input = "[example.ext] {values:[0x10, -3, 020, # hi\n 0.25f] more: [ {a:true}, {a:false} ]}"
+  let out = @textproto.format(input)
+  assert_eq(@textproto.format(out), out)
+  assert_true(out.contains("020,  # hi"))
+  let skip = "# txtpbfmt: disable\nkey:3"
+  assert_eq(@textproto.format(skip), skip)
+}
+
+///|
+test "reject incomplete or malformed input" {
+  for
+    text in [
+      "name 7", "value: [] ]", "a { b: 3", "a: [1 2]", "x: 12foo", "q: { item: }",
+      "x: 09", "x: 0x",
+    ] {
+    assert_true((Some(@textproto.format(text)) catch { _ => None }) is None)
+  }
+}

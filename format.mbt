@@ -1,0 +1,263 @@
+///|
+priv struct Parser {
+  tokens : Array[Token]
+  mut cursor : Int32
+  lines : Array[String]
+  scalars : Array[(String, Int32, Int32)]
+}
+
+///|
+fn Parser::next_text(self : Parser) -> String {
+  if self.cursor < self.tokens.length() {
+    self.tokens[self.cursor].text
+  } else {
+    ""
+  }
+}
+
+///|
+fn Parser::take(self : Parser) -> Token raise {
+  guard self.cursor < self.tokens.length() else {
+    fail("unexpected end of input")
+  }
+  let token = self.tokens[self.cursor]
+  self.cursor += 1
+  token
+}
+
+///|
+fn Parser::more(self : Parser, value : String) -> Bool {
+  if self.next_text() != value {
+    return false
+  }
+  self.cursor += 1
+  true
+}
+
+///|
+fn Parser::append(self : Parser, suffix : String) -> Unit {
+  let index = self.lines.length() - 1
+  self.lines[index] = self.lines[index] + suffix
+}
+
+///|
+fn Parser::comments(self : Parser, indent : String, inline_ok : Bool) -> Unit {
+  while self.cursor < self.tokens.length() &&
+        self.tokens[self.cursor].kind is Comment {
+    let token = self.tokens[self.cursor]
+    if inline_ok &&
+      self.cursor > 0 &&
+      self.tokens[self.cursor - 1].line == token.line &&
+      !self.lines.is_empty() {
+      self.append("  " + token.text.trim_end().to_owned())
+    } else {
+      self.lines.push(indent + token.text.trim_end().to_owned())
+    }
+    self.cursor += 1
+  }
+}
+
+///|
+fn identifier(word : String) -> Bool {
+  let mut first = true
+  for ch in word {
+    if ch != '_' && !ch.is_ascii_alphabetic() && (first || !ch.is_ascii_digit()) {
+      return false
+    }
+    first = false
+  }
+  !first
+}
+
+///|
+fn bare_scalar(word : String) -> Bool {
+  if identifier(word) || ["-inf", "-infinity", "-nan"].contains(word.to_lower()) {
+    return true
+  }
+  let number = word.strip_prefix("-").unwrap_or(word[:])
+  if number.has_prefix("0x") || number.has_prefix("0X") {
+    if number.length() < 3 {
+      return false
+    }
+    for ch in number[2:] {
+      if !ch.is_ascii_hexdigit() {
+        return false
+      }
+    }
+    return true
+  }
+  if number.length() > 1 &&
+    number.has_prefix("0") &&
+    !number.contains_any(chars=".eEfF") {
+    for ch in number {
+      if !ch.is_ascii_octdigit() {
+        return false
+      }
+    }
+    return true
+  }
+  let plain = if number.has_suffix("f") || number.has_suffix("F") {
+    number[:number.length() - 1]
+  } else {
+    number
+  }
+  if plain.is_empty() || plain.has_prefix("+") || plain.has_prefix("-") {
+    return false
+  }
+  for ch in plain {
+    if !ch.is_ascii_digit() && !".eE+-".contains_char(ch) {
+      return false
+    }
+  }
+  (Some(@string.parse_double(plain)) catch { _ => None }) is Some(_)
+}
+
+///|
+fn Parser::scalar(self : Parser, path : String) -> String raise {
+  let token = self.take()
+  let mut value = token.text
+  match token.kind {
+    Literal =>
+      while self.cursor < self.tokens.length() &&
+            self.tokens[self.cursor].kind is Literal {
+        value = value + " " + self.take().text
+      }
+    Word => {
+      if value == "-" {
+        value += self.take().text
+      }
+      guard bare_scalar(value) else {
+        fail("line \{token.line}: invalid scalar \{value}")
+      }
+    }
+    _ => fail("line \{token.line}: expected a scalar")
+  }
+  self.scalars.push((path, token.start, self.tokens[self.cursor - 1].end))
+  value
+}
+
+///|
+fn Parser::field_name(self : Parser) -> String raise {
+  let first = self.take()
+  if first.text == "[" {
+    let key = self.take()
+    guard key.kind is Word && self.more("]") else {
+      fail("line \{first.line}: malformed extension name")
+    }
+    return "[\{key.text}]"
+  }
+  guard first.kind is Word && identifier(first.text) else {
+    fail("line \{first.line}: expected a field name, found \{first.text}")
+  }
+  first.text
+}
+
+///|
+fn Parser::value(
+  self : Parser,
+  lead : String,
+  path : String,
+  depth : Int32,
+  in_list : Bool,
+) -> Unit raise {
+  guard depth < 96 else { fail("nesting limit exceeded") }
+  let indent = "  ".repeat(depth)
+  let open = self.next_text()
+  if open == "{" || open == "<" {
+    self.cursor += 1
+    let close = if open == "{" { "}" } else { ">" }
+    self.lines.push(indent + lead + "{")
+    self.comments(indent + "  ", true)
+    self.fields(depth + 1, path, close)
+    self.lines.push(indent + "}")
+  } else if !in_list && self.more("[") {
+    if self.more("]") {
+      self.lines.push(indent + lead + "[]")
+      return
+    }
+    self.lines.push(indent + lead + "[")
+    self.comments(indent + "  ", true)
+    let mut index = 0
+    while self.next_text() != "]" {
+      self.value("", "\{path}[\{index}]", depth + 1, true)
+      index += 1
+      let comma = self.more(",")
+      if comma {
+        self.append(",")
+      }
+      self.comments(indent + "  ", true)
+      if !comma {
+        break
+      }
+    }
+    guard self.more("]") else {
+      fail("expected a comma or closing bracket in \{path}")
+    }
+    self.lines.push(indent + "]")
+  } else {
+    let value = self.scalar(path)
+    self.lines.push(indent + lead + value)
+  }
+}
+
+///|
+fn Parser::fields(
+  self : Parser,
+  depth : Int32,
+  parent : String,
+  end : String,
+) -> Unit raise {
+  let indent = "  ".repeat(depth)
+  self.comments(indent, false)
+  while self.next_text() != end {
+    guard self.cursor < self.tokens.length() else {
+      fail("missing closing \{end}")
+    }
+    let name = self.field_name()
+    let path = if parent == "" { name } else { parent + "." + name }
+    self.comments(indent, false)
+    let colon = self.more(":")
+    self.comments(indent, false)
+    let message = self.next_text() == "{" || self.next_text() == "<"
+    guard message || colon else { fail("expected ':' after \{path}") }
+    self.value(name + (if message { " " } else { ": " }), path, depth, false)
+    if !self.more(",") {
+      ignore(self.more(";"))
+    }
+    self.comments(indent, true)
+  }
+  if !end.is_empty() {
+    self.cursor += 1
+  }
+}
+
+///|
+fn parse_tokens(input : Array[Char]) -> Parser raise {
+  let p = Parser::{ tokens: lex(input), cursor: 0, lines: [], scalars: [], }
+  p.fields(0, "", "")
+  p
+}
+
+///|
+fn disabled(source : String) -> Bool {
+  for line in source.split("\n") {
+    if line.trim() == "# txtpbfmt: disable" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Canonical two-space indentation with comments and field order preserved.
+pub fn format(source : String) -> String raise {
+  if disabled(source) {
+    return source
+  }
+  let result = parse_tokens(source.to_array())
+  if result.lines.is_empty() {
+    ""
+  } else {
+    result.lines.join("\n") + "\n"
+  }
+}
