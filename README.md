@@ -1,24 +1,29 @@
 # MoonTextProto · 保留注释的 TextProto 格式化与编辑
 
-维护 `.textproto`、`.pbtxt`、`.txtpb` 配置时，常常只想改一个端口或一项标签。MoonTextProto 可以格式化整份文件，也可以只替换目标标量，保留周围的注释、换行和引号。
+维护 `.textproto`、`.pbtxt` 或 `.txtpb` 文件时，经常只想改第二台服务器的端口。MoonTextProto 能列出精确字段路径，读取或替换指定值，也支持在一次校验后同时应用多处修改。
 
 ## 运行示例
 
-模块 `Sidney-sunny/textproto`。已用 MoonBit 1.0.0-rc1 验证 Wasm 与 Windows 原生后端。在项目根目录运行以下命令。
+模块 `Sidney-sunny/textproto`。已用 MoonBit 1.0.0-rc1 验证 Wasm 与 Windows 原生后端。在项目根目录运行以下命令，输出重定向请使用新路径。
 
 ```sh
 moon run cmd/main -- fmt examples/compact.pbtxt
 moon run cmd/main -- check examples/service.textproto
 moon run cmd/main -- set examples/service.textproto server.port 8443
 moon run cmd/main -- set-string examples/service.textproto 'labels[1]' staging
+moon run cmd/main -- fields examples/cluster.textproto
+moon run cmd/main -- get examples/cluster.textproto 'server[1].port'
+moon run cmd/main -- set-many examples/cluster.textproto examples/update.json
 ```
 
-`check` 输出 `OK`。第三条只将 `8080` 改成 `8443`，同行的 `# public listener` 仍在。第四条把第二个标签替换为带引号的字符串。结果写到标准输出，示例文件保持原样。
+`check` 输出 `OK`。第三条只将 `8080` 改成 `8443`，同行的 `# public listener` 仍在。第四条把第二个标签替换为带引号的字符串。结果写到标准输出，示例文件保持原样。 最后三条先列出可编辑路径，再读出 `8081`，最后将第二台服务器改为 `staging` 和 `9443`，并把第二个标签更新为 `qa`。
 
 ## 行为与边界
 
 - `fmt` 采用两格缩进和 LF 换行，保留字段顺序与注释内容，把尖括号消息统一为花括号。注释位置和换行可能随格式化调整。`check` 要求输入与本工具输出完全相同。
-- `set` 接受一项 TextProto 标量，`set-string` 负责字符串转义。路径支持点分隔字段名和从 0 开始的显式列表下标。路径不存在、重复字段无法唯一定位或尝试插入其他字段时会报错。
+- `fields` 按文件顺序输出 `path`、原始字面量 `literal` 及从 1 开始的行号 `line`。`get` 输出原始字面量，字符串包含引号。单个字段直接用字段名，重复字段及显式列表从 0 编号。例如 `server[1].port` 指向第二个同名消息。如果同名字段又是列表，可用 `row[0][1].x` 区分出现次序和列表位置。
+- `set` 接收一项 TextProto 标量，`set-string` 给普通文本加引号并转义。`set-many` 读取一个 JSON 对象，键为字段路径，值为包含 TextProto 字面量的 JSON 字符串。例如 `{"port":"443","enabled":"true"}`。字符串的写法见 [示例补丁](examples/update.json)。
+- 定点修改保留原有换行与周边注释。相邻引号拼接出的字符串可作为一个值读取。替换多段标量时，内部注释会保留在新值前面。遇到路径缺失、下标歧义、JSON 重复键或无效替换，整次操作不输出修改结果。
 - 内置语法解析器不加载 `.proto` 描述符，因此不检查字段是否存在于 schema、枚举范围或类型兼容性。接受常用消息、字符串、列表和扩展名，限制嵌套深度。遇到单行 `# txtpbfmt: disable` 指令时保留原文并拒绝定点修改。
 
 完整命令帮助可用 `moon run cmd/main -- --help` 查看。无效参数或输入返回非零退出码，错误写入标准错误流。
@@ -32,7 +37,14 @@ moon build --target wasm --deny-warn
 python tests/verify_cli.py
 ```
 
-验证脚本将 `FileDescriptorProto` 文本分别交给本工具和 `txtpbfmt`，再由 Google Protobuf 解析并比较消息内容。它还检查二次格式化不再改变结果、单字段修改和无效输入。需要 Python 3、`protobuf` 包和 `txtpbfmt`。 验证脚本仅用于测试，日常使用无需 Python。原生环境可另跑 `moon test --target native --deny-warn`。
+用 `FileDescriptorProto` 对照 Google Protobuf 和 `txtpbfmt`，检查格式化前后的消息内容、重复字段定位、拼接字符串内的注释、批量改动、错误输入和 CRLF。需要 Python 3、`protobuf` 和 `txtpbfmt`。 验证脚本仅用于测试，日常使用无需 Python。原生环境可另跑 `moon test --target native --deny-warn`。
+
+要对照 Windows 原生可执行文件，可再运行以下两条命令。其他系统使用本机生成的可执行文件路径。
+
+```powershell
+moon build --target native --release --deny-warn
+python tests/verify_cli.py --binary ./_build/native/release/build/cmd/main/main.exe
+```
 
 ## 参考与许可
 
