@@ -91,3 +91,40 @@ test "multi-edit validates everything and does not mutate the patch" {
     )
   }
 }
+
+///|
+test "concatenated strings keep comments through format and edit" {
+  let input = "box { name: 'ex'  # first\r\n # 保留\r\n 'ample' '!' # last\r\n }\r\n"
+  let fmt = @textproto.format(input)
+  assert_eq(
+    fmt, "box {\n  name: 'ex'  # first\n    # 保留\n    'ample' '!'  # last\n}\n",
+  )
+  assert_eq(@textproto.format(fmt), fmt)
+  assert_eq(
+    @textproto.get_scalar(input, "box.name"),
+    "'ex'  # first\r\n # 保留\r\n 'ample' '!'",
+  )
+  let result = @textproto.set_string(input, "box.name", "done")
+  assert_eq(
+    result, "box { name:   # first\r\n # 保留\r\n \"done\" # last\r\n }\r\n",
+  )
+  assert_eq(@textproto.get_scalar(result, "box.name"), "\"done\"")
+  assert_true(
+    (Some(@textproto.set_scalar(input, "box.name", "'x' # comment\n'y'")) catch {
+      _ => None
+    })
+    is None,
+  )
+}
+
+///|
+test "a sign and numeric literal allow comments between lexical tokens" {
+  let original = "values: [- # note\n 1.5, - 2, 3]"
+  let formatted = @textproto.format(original)
+  assert_eq(@textproto.format(formatted), formatted)
+  let edited = @textproto.set_scalar(original, "values[0]", "4")
+  assert_eq(edited, "values: [ # note\n 4, - 2, 3]")
+  assert_true(
+    (Some(@textproto.format("f: - # no digits")) catch { _ => None }) is None,
+  )
+}

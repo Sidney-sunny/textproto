@@ -32,6 +32,7 @@ priv struct Span {
   line : Int32
   start : Int32
   end : Int32
+  gaps : Array[(Int32, Int32)]
 }
 
 ///|
@@ -149,18 +150,81 @@ fn bare_scalar(word : String) -> Bool {
 }
 
 ///|
-fn Parser::scalar(self : Parser, path : FieldPath) -> String raise {
+fn Parser::next_non_comment(self : Parser) -> Int32 {
+  let mut next = self.cursor
+  while next < self.tokens.length() && self.tokens[next].kind is Comment {
+    next += 1
+  }
+  next
+}
+
+///|
+/// Comments are legal between adjacent string tokens or after a minus sign.
+/// Retain those gaps so a later edit never deletes a user's annotation.
+fn Parser::interior_comments(
+  self : Parser,
+  output : StringBuilder,
+  indent : String,
+  gaps : Array[(Int32, Int32)],
+) -> Unit raise {
+  let before = self.tokens[self.cursor - 1]
+  let next = self.next_non_comment()
+  guard next < self.tokens.length() else {
+    fail("line \{before.line}: incomplete scalar")
+  }
+  gaps.push((before.end, self.tokens[next].start))
+  let continuation = "\n" + indent + "  "
+  while self.cursor < next {
+    let comment = self.take()
+    output.write_string(
+      if before.line == comment.line {
+        "  "
+      } else {
+        continuation
+      },
+    )
+    output.write_string(comment.text.trim_end().to_owned())
+  }
+  output.write_string(continuation)
+}
+
+///|
+fn Parser::scalar(
+  self : Parser,
+  path : FieldPath,
+  indent : String,
+) -> String raise {
   let token = self.take()
-  let mut value = token.text
+  let output = StringBuilder()
+  output.write_string(token.text)
+  let gaps = []
   match token.kind {
     Literal =>
-      while self.cursor < self.tokens.length() &&
-            self.tokens[self.cursor].kind is Literal {
-        value = value + " " + self.take().text
+      while true {
+        let next = self.next_non_comment()
+        if next >= self.tokens.length() || !(self.tokens[next].kind is Literal) {
+          break
+        }
+        if next == self.cursor {
+          output.write_char(' ')
+        } else {
+          self.interior_comments(output, indent, gaps)
+        }
+        output.write_string(self.take().text)
       }
     Word => {
+      let mut value = token.text
       if value == "-" {
-        value += self.take().text
+        if self.cursor < self.tokens.length() &&
+          self.tokens[self.cursor].kind is Comment {
+          self.interior_comments(output, indent, gaps)
+        }
+        let digits = self.take()
+        guard digits.kind is Word else {
+          fail("line \{token.line}: expected a number")
+        }
+        value += digits.text
+        output.write_string(digits.text)
       }
       guard bare_scalar(value) else {
         fail("line \{token.line}: invalid scalar \{value}")
@@ -173,8 +237,9 @@ fn Parser::scalar(self : Parser, path : FieldPath) -> String raise {
     line: token.line,
     start: token.start,
     end: self.tokens[self.cursor - 1].end,
+    gaps,
   })
-  value
+  output.to_string()
 }
 
 ///|
@@ -244,7 +309,7 @@ fn Parser::value(
     }
     self.lines.push(indent + "]")
   } else {
-    let value = self.scalar(path)
+    let value = self.scalar(path, indent)
     self.lines.push(indent + lead + value)
   }
 }

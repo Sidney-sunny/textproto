@@ -45,7 +45,9 @@ async fn run(args : ArrayView[String]) -> Unit {
         ),
       )
     ["get", path, field] =>
-      println(@textproto.get_scalar(@fs.read_text(path), field))
+      @stdio.stdout.text.write(
+        @textproto.get_scalar(@fs.read_text(path), field) + "\n",
+      )
     ["set-many", path, patch] => {
       let values = patch_values(@fs.read_text(patch))
       @stdio.stdout.text.write(@textproto.set_many(@fs.read_text(path), values))

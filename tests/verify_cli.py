@@ -1,13 +1,22 @@
 """Run the built MoonBit CLI against independent data and reference tools."""
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import json
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "_build/wasm/debug/build/cmd/main/main.wasm"
+arguments = argparse.ArgumentParser(description=__doc__)
+arguments.add_argument("--binary", type=Path, help="test this native executable instead of the Wasm build")
+options = arguments.parse_args()
+if options.binary:
+    BINARY = options.binary.resolve()
+    CLI = [BINARY]
+else:
+    BINARY = ROOT / "_build/wasm/debug/build/cmd/main/main.wasm"
+    CLI = ["moonrun", BINARY, "--"]
 
 
 def process(*args, cwd=ROOT, data=b"", fail=False):
@@ -22,11 +31,11 @@ def process(*args, cwd=ROOT, data=b"", fail=False):
 
 
 def run(*args, **options):
-    return process("moonrun", BINARY, "--", *args, **options).decode("utf-8")
+    return process(*CLI, *args, **options).decode("utf-8")
 
 
 if not BINARY.is_file():
-    raise SystemExit("Run moon build --target wasm first.")
+    raise SystemExit(f"Build the selected CLI first. Missing file {BINARY}")
 
 
 from google.protobuf import descriptor_pb2, text_format
@@ -90,6 +99,16 @@ message_type { name:"B"
         patch.write_text(bad, encoding="utf-8")
         assert run("set-many", path, patch, fail=True) == ""
     assert path.read_bytes() == source.encode()
+    joined = 'name: "ex" # join\r\n  "ample.proto"  # keep\r\n'
+    path.write_bytes(joined.encode())
+    parsed = read_message(joined)
+    assert parsed.name == "example.proto"
+    assert read_message(run("fmt",path)) == read_message(process("txtpbfmt",data=joined.encode()).decode()) == parsed
+    assert run("get",path,"name") == '"ex" # join\r\n  "ample.proto"\n'
+    replaced = run("set-string",path,"name","updated.proto")
+    assert "# join\r\n" in replaced and "# keep\r\n" in replaced
+    assert read_message(replaced).name == "updated.proto"
+    assert run("set",path,"name", '"a" # extra\n "b"', fail=True) == ""
     path.write_bytes(b"message_type: {name: 'oops'")
     assert run("fmt", path, fail=True) == ""
 print("PASS: the official Protobuf parser reads the original, txtpbfmt and our output identically.")

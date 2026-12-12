@@ -46,7 +46,10 @@ fn validated_scalar(value : String) -> String raise {
     lines: [],
     scalars: [],
   }
-  ignore(parser.scalar(Root))
+  guard !parser.tokens.any(fn(t) { t.kind is Comment }) else {
+    fail("a replacement cannot add comments")
+  }
+  ignore(parser.scalar(Root, ""))
   guard parser.cursor == parser.tokens.length() else {
     fail("provide exactly one scalar value")
   }
@@ -76,6 +79,9 @@ pub fn set_many(
         err => fail("\{path}: \{err}")
       }
       output.write_string(String::from_array(chars[offset:span.start]))
+      for gap in span.gaps {
+        output.write_string(String::from_array(chars[gap.0:gap.1]))
+      }
       output.write_string(clean)
       offset = span.end
       pending.remove(path)
