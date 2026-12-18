@@ -59,3 +59,27 @@ test "a standalone disable directive protects BOM and CR files from edits" {
     "x: 1  # txtpbfmt: disable\ntext: '# txtpbfmt: disable'\n",
   )
 }
+
+///|
+test "format separators with independent comments on both sides" {
+  let source = "ids: [1 # first\n, # next\n 2] # list\n; # end\nnode {} # empty\n, flag:true"
+  let expected = "ids: [\n  1,  # first\n  # next\n  2\n]  # list\n# end\nnode {\n}  # empty\nflag: true\n"
+  assert_eq(@textproto.format(source), expected)
+  assert_eq(@textproto.format(expected), expected)
+  assert_eq(
+    @textproto.set_scalar(source, "ids[1]", "3"),
+    source.replace(old=" 2]", new=" 3]"),
+  )
+}
+
+///|
+test "comments do not relax the rules for list separators" {
+  let input = "nodes [{x: 1}\n # between\n, <x: 2>]"
+  assert_eq(@textproto.get_scalar(input, "nodes[1].x"), "2")
+  let formatted = @textproto.format(input)
+  assert_true(formatted.contains("},\n  # between\n  {"))
+  assert_eq(@textproto.format(formatted), formatted)
+  for bad in ["x:[1 # a\n,]", "x:[1 # a\n;2]", "x:[1 # a\n2]", "x:1 # a\n,;"] {
+    assert_true((Some(@textproto.format(bad)) catch { _ => None }) is None)
+  }
+}

@@ -159,6 +159,28 @@ fn Parser::next_non_comment(self : Parser) -> Int32 {
 }
 
 ///|
+/// Put a list comma on the value, before any trailing comment. When both
+/// sides have comments, start a new line for the one after the separator.
+fn Parser::separator(self : Parser, indent : String, in_list~ : Bool) -> Bool {
+  let next = self.next_non_comment()
+  let found = next < self.tokens.length() &&
+    (
+      self.tokens[next].text == "," ||
+      (!in_list && self.tokens[next].text == ";")
+    )
+  if in_list && found {
+    self.append(",")
+  }
+  let inline_ok = self.cursor == next
+  self.comments(indent, true)
+  if found {
+    self.cursor += 1
+    self.comments(indent, inline_ok)
+  }
+  found
+}
+
+///|
 /// Comments are legal between adjacent string tokens or after a minus sign.
 /// Retain those gaps so a later edit never deletes a user's annotation.
 fn Parser::interior_comments(
@@ -292,12 +314,7 @@ fn Parser::value(
       }
       self.value("", Index(path, index), depth + 1, true)
       index += 1
-      let comma = self.more(",")
-      if comma {
-        self.append(",")
-      }
-      self.comments(indent + "  ", true)
-      if !comma {
+      if !self.separator(indent + "  ", in_list=true) {
         break
       }
       guard self.next_text() != "]" else {
@@ -348,10 +365,7 @@ fn Parser::fields(
       fail("expected ':' after \{path.render()}")
     }
     self.value(name + (if message { " " } else { ": " }), path, depth, false)
-    if !self.more(",") {
-      ignore(self.more(";"))
-    }
-    self.comments(indent, true)
+    ignore(self.separator(indent, in_list=false))
   }
   if !end.is_empty() {
     self.cursor += 1
