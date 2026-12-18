@@ -4,6 +4,8 @@ version = "0.1.0"
 
 readme = "README.md"
 
+repository = "https://github.com/Sidney-sunny/textproto"
+
 license = "Apache-2.0"
 
 description = "Format and edit Protobuf text configuration files while retaining comments."
