@@ -367,9 +367,17 @@ fn parse_tokens(input : Array[Char]) -> Parser raise {
 
 ///|
 fn disabled(source : String) -> Bool {
-  for line in source.split("\n") {
-    if line.trim() == "# txtpbfmt: disable" {
-      return true
+  let directive = "# txtpbfmt: disable"
+  if !source.contains(directive) {
+    return false
+  }
+  // Match the lexer's leading BOM and LF, CRLF or bare CR line boundaries.
+  let content = source.strip_prefix("\uFEFF").unwrap_or(source[:])
+  for chunk in content.split("\r") {
+    for line in chunk.split("\n") {
+      if line.trim() == directive {
+        return true
+      }
     }
   }
   false

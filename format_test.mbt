@@ -38,3 +38,24 @@ test "message lists allow an omitted colon, scalar lists require one" {
     assert_true((Some(@textproto.format(input)) catch { _ => None }) is None)
   }
 }
+
+///|
+test "a standalone disable directive protects BOM and CR files from edits" {
+  for
+    source in [
+      "\uFEFF# txtpbfmt: disable\r\nx:1\r\n", "x:1\r  # txtpbfmt: disable  \ry:2",
+      "x:1\n\t# txtpbfmt: disable",
+    ] {
+    assert_eq(@textproto.format(source), source)
+    assert_eq(@textproto.get_scalar(source, "x"), "1")
+    assert_true(
+      (Some(@textproto.set_scalar(source, "x", "2")) catch { _ => None })
+      is None,
+    )
+  }
+  let inline = "x:1 # txtpbfmt: disable\rtext:'# txtpbfmt: disable'"
+  assert_eq(
+    @textproto.format(inline),
+    "x: 1  # txtpbfmt: disable\ntext: '# txtpbfmt: disable'\n",
+  )
+}
