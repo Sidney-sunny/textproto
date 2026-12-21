@@ -21,23 +21,12 @@ async fn read_input(path : String) -> String {
 }
 
 ///|
-/// Count Unicode scalars in the shared prefix. A missing final newline
-/// differs at the position just after the last character of the input.
-fn difference_position(source : String, formatted : String) -> (Int32, Int32) {
-  let mut line = 1
-  let mut column = 1
-  for pair in source.iter().zip(formatted.iter()) {
-    if pair.0 != pair.1 {
-      break
-    }
-    if pair.0 == '\n' {
-      line += 1
-      column = 1
-    } else {
-      column += 1
-    }
+fn input_label(path : String) -> String {
+  if path == "-" {
+    "<stdin>"
+  } else {
+    path
   }
-  (line, column)
 }
 
 ///|
@@ -62,13 +51,9 @@ async fn run(args : ArrayView[String]) -> Unit {
     ["fmt", path] =>
       @stdio.stdout.text.write(@textproto.format(read_input(path)))
     ["check", path] => {
-      let source = read_input(path)
-      let formatted = @textproto.format(source)
-      guard formatted == source else {
-        let (line, column) = difference_position(source, formatted)
-        let label = if path == "-" { "<stdin>" } else { path }
+      if @textproto.check(read_input(path)) is Some({ line, column, }) {
         @stdio.stderr.text.write(
-          "\{label}:\{line}:\{column}: formatting differs, run fmt\n",
+          "\{input_label(path)}:\{line}:\{column}: formatting differs, run fmt\n",
         )
         @env.exit(1)
       }
@@ -106,7 +91,14 @@ async fn run(args : ArrayView[String]) -> Unit {
 
 ///|
 async fn main {
-  run(@env.args()[1:]) catch {
+  let args = @env.args()[1:]
+  run(args) catch {
+    @textproto.SyntaxError(pos, message) => {
+      @stdio.stderr.text.write(
+        "\{input_label(args[1])}:\{pos.line}:\{pos.column}: \{message}\n",
+      )
+      @env.exit(1)
+    }
     err => {
       @stdio.stderr.text.write("\{err}\n")
       @env.exit(1)

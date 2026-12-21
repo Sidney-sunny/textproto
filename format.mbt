@@ -37,10 +37,26 @@ priv struct Span {
 
 ///|
 priv struct Parser {
+  input : Array[Char]
   tokens : Array[Token]
   mut cursor : Int32
   lines : Array[String]
   scalars : Array[Span]
+}
+
+///|
+fn Parser::new(input : Array[Char]) -> Parser raise SyntaxError {
+  { input, tokens: lex(input), cursor: 0, lines: [], scalars: [], }
+}
+
+///|
+fn Parser::error(self : Parser, message : String) -> SyntaxError {
+  let at = if self.cursor < self.tokens.length() {
+    self.tokens[self.cursor].start
+  } else {
+    self.input.length()
+  }
+  syntax_error(self.input, at, message)
 }
 
 ///|
@@ -53,9 +69,9 @@ fn Parser::next_text(self : Parser) -> String {
 }
 
 ///|
-fn Parser::take(self : Parser) -> Token raise {
+fn Parser::take(self : Parser) -> Token raise SyntaxError {
   guard self.cursor < self.tokens.length() else {
-    fail("unexpected end of input")
+    raise self.error("unexpected end of input")
   }
   let token = self.tokens[self.cursor]
   self.cursor += 1
@@ -95,58 +111,24 @@ fn Parser::comments(self : Parser, indent : String, inline_ok : Bool) -> Unit {
 }
 
 ///|
-fn identifier(word : String) -> Bool {
-  let mut first = true
-  for ch in word {
-    if ch != '_' && !ch.is_ascii_alphabetic() && (first || !ch.is_ascii_digit()) {
-      return false
-    }
-    first = false
-  }
-  !first
+fn identifier(word : StringView) -> Bool {
+  word =~ re"^[a-zA-Z_][a-zA-Z0-9_]*$"
 }
 
 ///|
+/// Match the Text Format numeric grammar without converting through Double.
+/// Only octal integers may have multiple leading zeros.
 fn bare_scalar(word : String) -> Bool {
-  if identifier(word) || ["-inf", "-infinity", "-nan"].contains(word.to_lower()) {
+  if identifier(word) {
     return true
   }
-  let number = word.strip_prefix("-").unwrap_or(word[:])
-  if number.has_prefix("0x") || number.has_prefix("0X") {
-    if number.length() < 3 {
-      return false
-    }
-    for ch in number[2:] {
-      if !ch.is_ascii_hexdigit() {
-        return false
-      }
-    }
-    return true
+  lexmatch word {
+    re"^-?0[xX][0-9a-fA-F]+$" => true
+    re"^-?0[0-7]+$" => true
+    re"^-?(0|[1-9][0-9]*)([.][0-9]*)?([eE][+\-]?[0-9]+)?[fF]?$" => true
+    re"^-?[.][0-9]+([eE][+\-]?[0-9]+)?[fF]?$" => true
+    _ => ["-inf", "-infinity", "-nan"].contains(word.to_lower())
   }
-  if number.length() > 1 &&
-    number.has_prefix("0") &&
-    !number.contains_any(chars=".eEfF") {
-    for ch in number {
-      if !ch.is_ascii_octdigit() {
-        return false
-      }
-    }
-    return true
-  }
-  let plain = if number.has_suffix("f") || number.has_suffix("F") {
-    number[:number.length() - 1]
-  } else {
-    number
-  }
-  if plain.is_empty() || plain.has_prefix("+") || plain.has_prefix("-") {
-    return false
-  }
-  for ch in plain {
-    if !ch.is_ascii_digit() && !".eE+-".contains_char(ch) {
-      return false
-    }
-  }
-  (Some(@string.parse_double(plain)) catch { _ => None }) is Some(_)
 }
 
 ///|
@@ -188,11 +170,11 @@ fn Parser::interior_comments(
   output : StringBuilder,
   indent : String,
   gaps : Array[(Int32, Int32)],
-) -> Unit raise {
+) -> Unit raise SyntaxError {
   let before = self.tokens[self.cursor - 1]
   let next = self.next_non_comment()
   guard next < self.tokens.length() else {
-    fail("line \{before.line}: incomplete scalar")
+    raise syntax_error(self.input, self.input.length(), "incomplete scalar")
   }
   gaps.push((before.end, self.tokens[next].start))
   let continuation = "\n" + indent + "  "
@@ -215,7 +197,7 @@ fn Parser::scalar(
   self : Parser,
   path : FieldPath,
   indent : String,
-) -> String raise {
+) -> String raise SyntaxError {
   let token = self.take()
   let output = StringBuilder()
   output.write_string(token.text)
@@ -243,16 +225,16 @@ fn Parser::scalar(
         }
         let digits = self.take()
         guard digits.kind is Word else {
-          fail("line \{token.line}: expected a number")
+          raise syntax_error(self.input, digits.start, "expected a number")
         }
         value += digits.text
         output.write_string(digits.text)
       }
       guard bare_scalar(value) else {
-        fail("line \{token.line}: invalid scalar \{value}")
+        raise syntax_error(self.input, token.start, "invalid scalar \{value}")
       }
     }
-    _ => fail("line \{token.line}: expected a scalar")
+    _ => raise syntax_error(self.input, token.start, "expected a scalar")
   }
   self.scalars.push(Span::{
     path,
@@ -265,17 +247,21 @@ fn Parser::scalar(
 }
 
 ///|
-fn Parser::field_name(self : Parser) -> String raise {
+fn Parser::field_name(self : Parser) -> String raise SyntaxError {
   let first = self.take()
   if first.text == "[" {
     let key = self.take()
     guard key.kind is Word && self.more("]") else {
-      fail("line \{first.line}: malformed extension name")
+      raise syntax_error(self.input, first.start, "malformed extension name")
     }
     return "[\{key.text}]"
   }
   guard first.kind is Word && identifier(first.text) else {
-    fail("line \{first.line}: expected a field name, found \{first.text}")
+    raise syntax_error(
+      self.input,
+      first.start,
+      "expected a field name, found \{first.text}",
+    )
   }
   first.text
 }
@@ -287,8 +273,8 @@ fn Parser::value(
   path : FieldPath,
   depth : Int32,
   in_list : Bool,
-) -> Unit raise {
-  guard depth < 96 else { fail("nesting limit exceeded") }
+) -> Unit raise SyntaxError {
+  guard depth < 96 else { raise self.error("nesting limit exceeded") }
   let indent = "  ".repeat(depth)
   let open = self.next_text()
   if open == "{" || open == "<" {
@@ -310,7 +296,7 @@ fn Parser::value(
     while self.next_text() != "]" {
       let item_message = self.next_text() == "{" || self.next_text() == "<"
       guard item_message == messages else {
-        fail("a list cannot mix messages and scalars")
+        raise self.error("a list cannot mix messages and scalars")
       }
       self.value("", Index(path, index), depth + 1, true)
       index += 1
@@ -318,11 +304,13 @@ fn Parser::value(
         break
       }
       guard self.next_text() != "]" else {
-        fail("trailing comma inside a list")
+        raise self.error("trailing comma inside a list")
       }
     }
     guard self.more("]") else {
-      fail("expected a comma or closing bracket in \{path.render()}")
+      raise self.error(
+        "expected a comma or closing bracket in \{path.render()}",
+      )
     }
     self.lines.push(indent + "]")
   } else {
@@ -337,13 +325,13 @@ fn Parser::fields(
   depth : Int32,
   parent : FieldPath,
   end : String,
-) -> Unit raise {
+) -> Unit raise SyntaxError {
   let siblings = Map([])
   let indent = "  ".repeat(depth)
   self.comments(indent, false)
   while self.next_text() != end {
     guard self.cursor < self.tokens.length() else {
-      fail("missing closing \{end}")
+      raise self.error("missing closing \{end}")
     }
     let name = self.field_name()
     let occurrence = siblings.get(name).unwrap_or(0)
@@ -362,7 +350,7 @@ fn Parser::fields(
       lookahead < self.tokens.length() &&
       ["{", "<", "]"].contains(self.tokens[lookahead].text)
     guard message || colon || messages else {
-      fail("expected ':' after \{path.render()}")
+      raise self.error("expected ':' after \{path.render()}")
     }
     self.value(name + (if message { " " } else { ": " }), path, depth, false)
     ignore(self.separator(indent, in_list=false))
@@ -373,8 +361,8 @@ fn Parser::fields(
 }
 
 ///|
-fn parse_tokens(input : Array[Char]) -> Parser raise {
-  let p = Parser::{ tokens: lex(input), cursor: 0, lines: [], scalars: [], }
+fn parse_tokens(input : Array[Char]) -> Parser raise SyntaxError {
+  let p = Parser::new(input)
   p.fields(0, Root, "")
   p
 }
@@ -399,7 +387,7 @@ fn disabled(source : String) -> Bool {
 
 ///|
 /// Canonical two-space indentation with comments and field order preserved.
-pub fn format(source : String) -> String raise {
+pub fn format(source : String) -> String raise SyntaxError {
   if disabled(source) {
     return source
   }

@@ -83,3 +83,29 @@ test "comments do not relax the rules for list separators" {
     assert_true((Some(@textproto.format(bad)) catch { _ => None }) is None)
   }
 }
+
+///|
+test "numeric literals follow Text Format spelling independently of machine range" {
+  for
+    literal in [
+      "0", "-0", "- 077", "0Xabcdef", "0.5", "-.5e+20f", "1.", "1.e-2", "10F", "-inf",
+      "-INFINITY", "nan", "1e100000", "18446744073709551615",
+    ] {
+    let source = "n: " + literal
+    assert_eq(@textproto.get_scalar(source, "n"), literal)
+    assert_eq(@textproto.set_scalar("n: 0", "n", literal), source)
+  }
+  for
+    literal in [
+      "00.5", "09e1", "01f", "0x", "-09", ".", "-.", "1e", "1e--3", "1e+", "1.2.3",
+      "+1", "1_2", "12name", "--1",
+    ] {
+    assert_true(
+      (Some(@textproto.format("n: " + literal)) catch { _ => None }) is None,
+    )
+    assert_true(
+      (Some(@textproto.set_scalar("n: 0", "n", literal)) catch { _ => None })
+      is None,
+    )
+  }
+}

@@ -40,12 +40,7 @@ pub fn get_scalar(source : String, path : String) -> String raise {
 /// Validate a scalar in isolation so the argument cannot introduce another field.
 fn validated_scalar(value : String) -> String raise {
   let clean = value.trim().to_owned()
-  let parser = Parser::{
-    tokens: lex(clean.to_array()),
-    cursor: 0,
-    lines: [],
-    scalars: [],
-  }
+  let parser = Parser::new(clean.to_array())
   guard !parser.tokens.any(fn(t) { t.kind is Comment }) else {
     fail("a replacement cannot add comments")
   }

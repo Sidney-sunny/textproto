@@ -6,9 +6,11 @@ import {
 }
 
 // Values
+pub fn check(String) -> Position? raise SyntaxError
+
 pub fn fields(String) -> Array[Field] raise
 
-pub fn format(String) -> String raise
+pub fn format(String) -> String raise SyntaxError
 
 pub fn get_scalar(String, String) -> String raise
 
@@ -19,6 +21,10 @@ pub fn set_scalar(String, String, String) -> String raise
 pub fn set_string(String, String, String) -> String raise
 
 // Errors
+pub(all) suberror SyntaxError {
+  SyntaxError(Position, String)
+}
+pub impl Show for SyntaxError
 
 // Types and methods
 #derive(@json.ToJson)
@@ -26,6 +32,12 @@ pub struct Field {
   path : String
   literal : String
   line : Int32
+}
+
+#derive(Eq, @json.ToJson)
+pub(all) struct Position {
+  line : Int32
+  column : Int32
 }
 
 // Type aliases

@@ -18,3 +18,20 @@ test "bad escapes and unterminated strings fail" {
     assert_true((Some(lex(source.to_array())) catch { _ => None }) is None)
   }
 }
+
+///|
+test "escape boundaries respect byte and Unicode scalar ranges" {
+  for
+    source in [
+      "'\\0\\37\\3779'", "'\\xF\\xff'", "'\\uD7FF\\ue000'", "'\\U0001F30D\\U0010ffff'",
+    ] {
+    assert_eq(lex(source.to_array())[0].text, source)
+  }
+  for
+    source in [
+      "'\\400'", "'\\777'", "'\\uD800'", "'\\udfff'", "'\\U0000D800'", "'\\U00110000'",
+      "'\\Uffffffff'", "# bad\u0000comment",
+    ] {
+    assert_true((Some(lex(source.to_array())) catch { _ => None }) is None)
+  }
+}
