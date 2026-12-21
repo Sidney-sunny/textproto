@@ -9,18 +9,27 @@ priv enum FieldPath {
 
 ///|
 fn FieldPath::render(self : FieldPath) -> String {
+  let output = StringBuilder()
+  self.write_to(output)
+  output.to_string()
+}
+
+///|
+fn FieldPath::write_to(self : FieldPath, output : StringBuilder) -> Unit {
   match self {
-    Root => ""
-    Index(parent, i) => parent.render() + "[\{i}]"
+    Root => ()
+    Index(parent, i) => {
+      parent.write_to(output)
+      output <+ "[\{i}]"
+    }
     Key(parent, name, ordinal, siblings) => {
-      let prefix = match parent {
-        Root => ""
-        _ => parent.render() + "."
+      if !(parent is Root) {
+        parent.write_to(output)
+        output.write_char('.')
       }
+      output.write_string(name)
       if siblings[name] > 1 {
-        prefix + name + "[\{ordinal}]"
-      } else {
-        prefix + name
+        output <+ "[\{ordinal}]"
       }
     }
   }
@@ -39,13 +48,17 @@ priv struct Parser {
   input : Array[Char]
   tokens : Array[Token]
   mut cursor : Int32
+  formatting : Bool
   lines : Array[String]
   scalars : Array[(FieldPath, Span)]
 }
 
 ///|
-fn Parser::new(input : Array[Char]) -> Parser raise SyntaxError {
-  { input, tokens: lex(input), cursor: 0, lines: [], scalars: [], }
+fn Parser::new(
+  input : Array[Char],
+  formatting~ : Bool = false,
+) -> Parser raise SyntaxError {
+  { input, tokens: lex(input), cursor: 0, formatting, lines: [], scalars: [], }
 }
 
 ///|
@@ -87,6 +100,18 @@ fn Parser::more(self : Parser, value : String) -> Bool {
 }
 
 ///|
+fn Parser::emit(
+  self : Parser,
+  indent : String,
+  lead : String,
+  text : String,
+) -> Unit {
+  if self.formatting {
+    self.lines.push(indent + lead + text)
+  }
+}
+
+///|
 fn Parser::append(self : Parser, suffix : String) -> Unit {
   let index = self.lines.length() - 1
   self.lines[index] = self.lines[index] + suffix
@@ -94,6 +119,10 @@ fn Parser::append(self : Parser, suffix : String) -> Unit {
 
 ///|
 fn Parser::comments(self : Parser, indent : String, inline_ok : Bool) -> Unit {
+  if !self.formatting {
+    self.cursor = self.next_non_comment()
+    return
+  }
   while self.cursor < self.tokens.length() &&
         self.tokens[self.cursor].kind is Comment {
     let token = self.tokens[self.cursor]
@@ -151,11 +180,12 @@ fn Parser::separator(self : Parser, indent : String, in_list~ : Bool) -> Bool {
     )
   // If both sides have comments, keep the separator as an anchor for
   // an inline disable marker. It must never become a standalone directive.
-  let keep_separator = found &&
+  let keep_separator = self.formatting &&
+    found &&
     next > self.cursor &&
     next + 1 < self.tokens.length() &&
     self.tokens[next + 1].text.trim_end() == disable_directive
-  if in_list && found && !keep_separator {
+  if self.formatting && in_list && found && !keep_separator {
     self.append(",")
   }
   let inline_ok = self.cursor == next
@@ -171,45 +201,10 @@ fn Parser::separator(self : Parser, indent : String, in_list~ : Bool) -> Bool {
 }
 
 ///|
-/// Comments are legal between adjacent string tokens or after a minus sign.
-/// Retain those gaps so a later edit never deletes a user's annotation.
-fn Parser::interior_comments(
-  self : Parser,
-  output : StringBuilder,
-  indent : String,
-  gaps : Array[(Int32, Int32)],
-) -> Unit raise SyntaxError {
-  let before = self.tokens[self.cursor - 1]
-  let next = self.next_non_comment()
-  guard next < self.tokens.length() else {
-    raise syntax_error(self.input, self.input.length(), "incomplete scalar")
-  }
-  gaps.push((before.end, self.tokens[next].start))
-  let continuation = "\n" + indent + "  "
-  while self.cursor < next {
-    let comment = self.take()
-    output.write_string(
-      if before.line == comment.line {
-        "  "
-      } else {
-        continuation
-      },
-    )
-    output.write_string(comment.text.trim_end().to_owned())
-  }
-  output.write_string(continuation)
-}
-
-///|
-fn Parser::scalar(
-  self : Parser,
-  path : FieldPath,
-  indent : String,
-) -> String raise SyntaxError {
+/// Consume exactly one scalar, including comments between its tokens.
+/// A bare replacement uses the same grammar without any output or index.
+fn Parser::consume_scalar(self : Parser) -> Unit raise SyntaxError {
   let token = self.take()
-  let output = StringBuilder()
-  output.write_string(token.text)
-  let gaps = []
   match token.kind {
     Literal =>
       while true {
@@ -217,26 +212,20 @@ fn Parser::scalar(
         if next >= self.tokens.length() || !(self.tokens[next].kind is Literal) {
           break
         }
-        if next == self.cursor {
-          output.write_char(' ')
-        } else {
-          self.interior_comments(output, indent, gaps)
-        }
-        output.write_string(self.take().text)
+        self.cursor = next + 1
       }
     Word => {
       let mut value = token.text
       if value == "-" {
-        if self.cursor < self.tokens.length() &&
-          self.tokens[self.cursor].kind is Comment {
-          self.interior_comments(output, indent, gaps)
+        self.cursor = self.next_non_comment()
+        guard self.cursor < self.tokens.length() else {
+          raise self.error("incomplete scalar")
         }
         let digits = self.take()
         guard digits.kind is Word else {
           raise syntax_error(self.input, digits.start, "expected a number")
         }
         value += digits.text
-        output.write_string(digits.text)
       }
       guard bare_scalar(value) else {
         raise syntax_error(self.input, token.start, "invalid scalar \{value}")
@@ -244,18 +233,57 @@ fn Parser::scalar(
     }
     _ => raise syntax_error(self.input, token.start, "expected a scalar")
   }
-  self.scalars.push(
-    (
-      path,
-      Span::{
-        line: token.line,
-        start: token.start,
-        end: self.tokens[self.cursor - 1].end,
-        gaps,
-      },
-    ),
-  )
+}
+
+///|
+fn Parser::scalar_text(self : Parser, start : Int32, indent : String) -> String {
+  let first = self.tokens[start]
+  if self.cursor == start + 1 {
+    return first.text
+  }
+  let output = StringBuilder()
+  output.write_string(first.text)
+  let continuation = "\n" + indent + "  "
+  for i in (start + 1)..<self.cursor {
+    let previous = self.tokens[i - 1]
+    let token = self.tokens[i]
+    if token.kind is Comment {
+      output.write_string(
+        if previous.line == token.line {
+          "  "
+        } else {
+          continuation
+        },
+      )
+      output.write_string(token.text.trim_end().to_owned())
+    } else {
+      if previous.kind is Comment {
+        output.write_string(continuation)
+      } else if previous.kind is Literal {
+        output.write_char(' ')
+      }
+      output.write_string(token.text)
+    }
+  }
   output.to_string()
+}
+
+///|
+/// Record each complete gap containing a comment, including original line
+/// endings. Plain gaps between quoted tokens disappear with the old value.
+fn Parser::scalar_span(self : Parser, start : Int32) -> Span {
+  let first = self.tokens[start]
+  let gaps = []
+  let mut last = start
+  for i in (start + 1)..<self.cursor {
+    if !(self.tokens[i].kind is Comment) {
+      if last + 1 < i {
+        gaps.push((self.tokens[last].end, self.tokens[i].start))
+      }
+      last = i
+    }
+  }
+  { line: first.line, start: first.start, end: self.tokens[last].end, gaps, }
 }
 
 ///|
@@ -292,6 +320,10 @@ fn Parser::field_name(
       }
       let part = self.tokens[self.cursor]
       if part.kind is Comment {
+        self.cursor += 1
+        if !self.formatting {
+          continue
+        }
         if part.text.trim_end() == disable_directive {
           // Keep this comment attached to the preceding name fragment.
           let prefix = parts.to_string()
@@ -307,7 +339,6 @@ fn Parser::field_name(
         } else {
           self.lines.push(indent + part.text.trim_end().to_owned())
         }
-        self.cursor += 1
       } else if part.kind is Word || part.text == "," || part.text == ";" {
         parts.write_string(part.text)
         self.cursor += 1
@@ -349,16 +380,16 @@ fn Parser::value(
   if open == "{" || open == "<" {
     self.cursor += 1
     let close = if open == "{" { "}" } else { ">" }
-    self.lines.push(indent + lead + "{")
+    self.emit(indent, lead, "{")
     self.comments(indent + "  ", true)
     self.fields(depth + 1, path, close)
-    self.lines.push(indent + "}")
+    self.emit(indent, "", "}")
   } else if !in_list && self.more("[") {
     if self.more("]") {
-      self.lines.push(indent + lead + "[]")
+      self.emit(indent, lead, "[]")
       return
     }
-    self.lines.push(indent + lead + "[")
+    self.emit(indent, lead, "[")
     self.comments(indent + "  ", true)
     let mut index = 0
     let messages = self.next_text() == "{" || self.next_text() == "<"
@@ -381,10 +412,75 @@ fn Parser::value(
         "expected a comma or closing bracket in \{path.render()}",
       )
     }
-    self.lines.push(indent + "]")
+    self.emit(indent, "", "]")
   } else {
-    let value = self.scalar(path, indent)
-    self.lines.push(indent + lead + value)
+    let start = self.cursor
+    self.consume_scalar()
+    if self.formatting {
+      self.emit(indent, lead, self.scalar_text(start, indent))
+    } else {
+      self.scalars.push((path, self.scalar_span(start)))
+    }
+  }
+}
+
+///|
+/// Skip the optional colon and any surrounding comments. Only the formatter
+/// needs to replay these comments after we know which field syntax to use.
+fn Parser::field_prefix(
+  self : Parser,
+  name : String,
+  display : String,
+  indent : String,
+  path : FieldPath,
+) -> String raise SyntaxError {
+  let after_name = self.cursor
+  self.cursor = self.next_non_comment()
+  let before_colon = self.cursor
+  let colon = self.more(":")
+  let after_colon = self.cursor
+  self.cursor = self.next_non_comment()
+  let message = self.next_text() == "{" || self.next_text() == "<"
+  if name.contains("/") && !message {
+    raise self.error("expected a message for Any field \{name}")
+  }
+  let mut lookahead = self.cursor + 1
+  while lookahead < self.tokens.length() &&
+        self.tokens[lookahead].kind is Comment {
+    lookahead += 1
+  }
+  let messages = self.next_text() == "[" &&
+    lookahead < self.tokens.length() &&
+    ["{", "<", "]"].contains(self.tokens[lookahead].text)
+  guard message || colon || messages else {
+    raise self.error("expected ':' after \{path.render()}")
+  }
+  if !self.formatting {
+    return ""
+  }
+  let header = if message { display } else { display + ":" }
+  if after_name != before_colon || self.cursor != after_colon {
+    let keep_colon = colon &&
+      after_name < before_colon &&
+      self.cursor > after_colon &&
+      self.tokens[after_colon].text.trim_end() == disable_directive
+    self.lines.push(indent + (if keep_colon { display } else { header }))
+    self.cursor = after_name
+    self.comments(indent + "  ", true)
+    if colon {
+      self.cursor += 1
+      if keep_colon {
+        self.lines.push(indent + ":")
+      }
+      self.comments(indent + "  ", keep_colon || after_name == before_colon)
+    }
+    if message || self.next_text() == "[" {
+      ""
+    } else {
+      "  "
+    }
+  } else {
+    header + " "
   }
 }
 
@@ -406,51 +502,7 @@ fn Parser::fields(
     let occurrence = siblings.get(name).unwrap_or(0)
     siblings[name] = occurrence + 1
     let path = FieldPath::Key(parent, name, occurrence, siblings)
-    let after_name = self.cursor
-    self.cursor = self.next_non_comment()
-    let before_colon = self.cursor
-    let colon = self.more(":")
-    let after_colon = self.cursor
-    self.cursor = self.next_non_comment()
-    let message = self.next_text() == "{" || self.next_text() == "<"
-    if name.contains("/") && !message {
-      raise self.error("expected a message for Any field \{name}")
-    }
-    let mut lookahead = self.cursor + 1
-    while lookahead < self.tokens.length() &&
-          self.tokens[lookahead].kind is Comment {
-      lookahead += 1
-    }
-    let messages = self.next_text() == "[" &&
-      lookahead < self.tokens.length() &&
-      ["{", "<", "]"].contains(self.tokens[lookahead].text)
-    guard message || colon || messages else {
-      raise self.error("expected ':' after \{path.render()}")
-    }
-    let header = if message { display } else { display + ":" }
-    let prefix = if after_name != before_colon || self.cursor != after_colon {
-      let keep_colon = colon &&
-        after_name < before_colon &&
-        self.cursor > after_colon &&
-        self.tokens[after_colon].text.trim_end() == disable_directive
-      self.lines.push(indent + (if keep_colon { display } else { header }))
-      self.cursor = after_name
-      self.comments(indent + "  ", true)
-      if colon {
-        self.cursor += 1
-        if keep_colon {
-          self.lines.push(indent + ":")
-        }
-        self.comments(indent + "  ", keep_colon || after_name == before_colon)
-      }
-      if message || self.next_text() == "[" {
-        ""
-      } else {
-        "  "
-      }
-    } else {
-      header + " "
-    }
+    let prefix = self.field_prefix(name, display, indent, path)
     self.value(prefix, path, depth, false)
     ignore(self.separator(indent, in_list=false))
   }
@@ -460,8 +512,11 @@ fn Parser::fields(
 }
 
 ///|
-fn parse_tokens(input : Array[Char]) -> Parser raise SyntaxError {
-  let p = Parser::new(input)
+fn parse_tokens(
+  input : Array[Char],
+  formatting~ : Bool = false,
+) -> Parser raise SyntaxError {
+  let p = Parser::new(input, formatting~)
   p.fields(0, Root, "")
   p
 }
@@ -492,7 +547,7 @@ pub fn format(source : String) -> String raise SyntaxError {
   if disabled(source) {
     return source
   }
-  let result = parse_tokens(source.to_array())
+  let result = parse_tokens(source.to_array(), formatting=true)
   if result.lines.is_empty() {
     ""
   } else {

@@ -178,3 +178,15 @@ test "comments between field name, colon and value keep their tokens" {
     )
   }
 }
+
+///|
+test "the nesting limit applies to both formatting and field lookup" {
+  let source = "n{".repeat(95) + "x:1" + "}".repeat(95)
+  let path = "n.".repeat(95) + "x"
+  assert_eq(@textproto.get_scalar(source, path), "1")
+  let formatted = @textproto.format(source)
+  assert_true(@textproto.check(formatted) is None)
+  let deeper = "n{" + source + "}"
+  assert_true((Some(@textproto.format(deeper)) catch { _ => None }) is None)
+  assert_true((Some(@textproto.parse(deeper)) catch { _ => None }) is None)
+}

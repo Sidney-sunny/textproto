@@ -62,7 +62,7 @@ fn validated_scalar(path : String, value : String) -> String raise EditError {
   guard !parser.tokens.any(fn(t) { t.kind is Comment }) else {
     raise InvalidReplacement(path, "a replacement cannot add comments")
   }
-  ignore(parser.scalar(Root, "")) catch {
+  parser.consume_scalar() catch {
     SyntaxError(_, message) => raise InvalidReplacement(path, message)
   }
   guard parser.cursor == parser.tokens.length() else {

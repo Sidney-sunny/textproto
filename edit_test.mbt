@@ -236,3 +236,16 @@ test "a disabled document is readable but rejects batch edits" {
   }
   assert_true(rejected)
 }
+
+///|
+test "preserve multiple comment gaps in a batch without copying plain gaps" {
+  let source = "a:'x''y' # one\r\n 'z' # two\r\n  'q' b:- # sign\r\n  3"
+  let doc = @textproto.parse(source)
+  assert_eq(doc.get_scalar("a"), "'x''y' # one\r\n 'z' # two\r\n  'q'")
+  let edited = doc.set_many(Map([("b", "4"), ("a", "'new'")]))
+  assert_eq(edited, "a: # one\r\n  # two\r\n  'new' b: # sign\r\n  4")
+  let formatted = @textproto.format(edited)
+  assert_eq(@textproto.format(formatted), formatted)
+  assert_eq(@textproto.get_scalar(formatted, "a"), "'new'")
+  assert_eq(@textproto.get_scalar(formatted, "b"), "4")
+}
