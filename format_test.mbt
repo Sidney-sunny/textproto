@@ -109,3 +109,72 @@ test "numeric literals follow Text Format spelling independently of machine rang
     )
   }
 }
+
+///|
+test "split extension names normalize to the same indexed path without losing comments" {
+  let source = "[ pkg. # first name\r\n key ] : 1 [pkg.key]:2"
+  let doc = @textproto.parse(source)
+  assert_eq(doc.get_scalar("[pkg.key][0]"), "1")
+  assert_eq(doc.get_scalar("[pkg.key][1]"), "2")
+  assert_eq(
+    doc.set_many(Map([("[pkg.key][0]", "9")])),
+    source.replace(old=": 1", new=": 9"),
+  )
+  let formatted = @textproto.format(source)
+  assert_eq(formatted, "# first name\n[pkg.key]: 1\n[pkg.key]: 2\n")
+  assert_eq(@textproto.format(formatted), formatted)
+}
+
+///|
+test "expanded Any paths use the full URL and require a message" {
+  let source = "detail { [ type.googleapis.com / google.protobuf.Int32Value ]:<value: 7> }"
+  let path = "detail.[type.googleapis.com/google.protobuf.Int32Value].value"
+  assert_eq(@textproto.get_scalar(source, path), "7")
+  assert_eq(
+    @textproto.set_scalar(source, path, "9"),
+    source.replace(old="7", new="9"),
+  )
+  let formatted = @textproto.format(source)
+  assert_true(
+    formatted.contains("[type.googleapis.com/google.protobuf.Int32Value] {"),
+  )
+  assert_eq(@textproto.get_scalar(formatted, path), "7")
+  assert_eq(@textproto.format(formatted), formatted)
+  let url = "foo-bar/v1/a%20b;x,y/Pkg_2.Message"
+  assert_eq(@textproto.get_scalar("[\{url}] { id: 42 }", "[\{url}].id"), "42")
+}
+
+///|
+test "malformed qualified names cannot enter the scalar index" {
+  for
+    source in [
+      "[]:1", "[.foo]:1", "[foo.]:1", "[a..b]:1", "[a.1b]:1", "[foo-bar]:1", "[a:b]:1",
+      "[a/b]:1", "[a/b]:[1]", "[a/b]:[]", "[a/b]:[{}]", "[foo/]:{}", "[/foo]{}",
+      "[//foo]{}", "[foo%xx/pkg.Type]{}", "[pkg.name",
+    ] {
+    assert_true((Some(@textproto.parse(source)) catch { _ => None }) is None)
+  }
+}
+
+///|
+test "comments between field name, colon and value keep their tokens" {
+  let input = "server: # public\n<port: # staging\n9443> label # string\n: 'qa'"
+  let formatted = @textproto.format(input)
+  assert_eq(@textproto.format(formatted), formatted)
+  assert_eq(@textproto.get_scalar(formatted, "server.port"), "9443")
+  assert_eq(@textproto.get_scalar(formatted, "label"), "'qa'")
+  assert_true(formatted.contains("port:  # staging\n    9443"))
+  for
+    source in [
+      "x: # txtpbfmt: disable\n1", "x # txtpbfmt: disable\n:1", "x:1 # before\n; # txtpbfmt: disable\ny: 2",
+      "x:1 [pkg. # txtpbfmt: disable\nkey]:3",
+    ] {
+    let output = @textproto.format(source)
+    assert_true(output.contains("# txtpbfmt: disable"))
+    assert_eq(@textproto.format(output), output)
+    assert_eq(
+      @textproto.get_scalar(@textproto.set_scalar(output, "x", "5"), "x"),
+      "5",
+    )
+  }
+}

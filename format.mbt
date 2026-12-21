@@ -149,14 +149,23 @@ fn Parser::separator(self : Parser, indent : String, in_list~ : Bool) -> Bool {
       self.tokens[next].text == "," ||
       (!in_list && self.tokens[next].text == ";")
     )
-  if in_list && found {
+  // If both sides have comments, keep the separator as an anchor for
+  // an inline disable marker. It must never become a standalone directive.
+  let keep_separator = found &&
+    next > self.cursor &&
+    next + 1 < self.tokens.length() &&
+    self.tokens[next + 1].text.trim_end() == disable_directive
+  if in_list && found && !keep_separator {
     self.append(",")
   }
   let inline_ok = self.cursor == next
   self.comments(indent, true)
   if found {
+    if keep_separator {
+      self.lines.push(indent + self.tokens[next].text)
+    }
     self.cursor += 1
-    self.comments(indent, inline_ok)
+    self.comments(indent, inline_ok || keep_separator)
   }
   found
 }
@@ -250,14 +259,71 @@ fn Parser::scalar(
 }
 
 ///|
-fn Parser::field_name(self : Parser) -> String raise SyntaxError {
+/// A bracketed name can be an extension or an expanded Any type URL.
+/// The prefix allows URL characters and percent escapes, the final part
+/// must always be a qualified Protobuf type name.
+fn bracket_name(key : String) -> Bool {
+  let name = match key.rev_split_once("/") {
+    None => key[:]
+    Some((prefix, name)) => {
+      guard !prefix.has_prefix("/") &&
+        prefix =~ re"^([a-zA-Z0-9_.~!$&()*+,;=/\-]|%[a-fA-F0-9]{2})+$" else {
+        return false
+      }
+      name
+    }
+  }
+  name.split(".").all(identifier)
+}
+
+///|
+fn Parser::field_name(
+  self : Parser,
+  indent : String,
+) -> (String, String) raise SyntaxError {
   let first = self.take()
   if first.text == "[" {
-    let key = self.take()
-    guard key.kind is Word && self.more("]") else {
-      raise syntax_error(self.input, first.start, "malformed extension name")
+    let parts = StringBuilder()
+    let mut display = "["
+    let mut printed = 0
+    while !self.more("]") {
+      if self.cursor == self.tokens.length() {
+        raise self.error("missing closing ] in field name")
+      }
+      let part = self.tokens[self.cursor]
+      if part.kind is Comment {
+        if part.text.trim_end() == disable_directive {
+          // Keep this comment attached to the preceding name fragment.
+          let prefix = parts.to_string()
+          self.lines.push(
+            indent +
+            display +
+            prefix[printed:].to_owned() +
+            "  " +
+            disable_directive,
+          )
+          printed = prefix.length()
+          display = "  "
+        } else {
+          self.lines.push(indent + part.text.trim_end().to_owned())
+        }
+        self.cursor += 1
+      } else if part.kind is Word || part.text == "," || part.text == ";" {
+        parts.write_string(part.text)
+        self.cursor += 1
+      } else {
+        raise self.error("unexpected token in field name")
+      }
     }
-    return "[\{key.text}]"
+    let key = parts.to_string()
+    guard bracket_name(key) else {
+      raise syntax_error(
+        self.input,
+        first.start,
+        "malformed extension or Any name",
+      )
+    }
+    return ("[\{key}]", display + key[printed:].to_owned() + "]")
   }
   guard first.kind is Word && identifier(first.text) else {
     raise syntax_error(
@@ -266,7 +332,7 @@ fn Parser::field_name(self : Parser) -> String raise SyntaxError {
       "expected a field name, found \{first.text}",
     )
   }
-  first.text
+  (first.text, first.text)
 }
 
 ///|
@@ -336,14 +402,20 @@ fn Parser::fields(
     guard self.cursor < self.tokens.length() else {
       raise self.error("missing closing \{end}")
     }
-    let name = self.field_name()
+    let (name, display) = self.field_name(indent)
     let occurrence = siblings.get(name).unwrap_or(0)
     siblings[name] = occurrence + 1
     let path = FieldPath::Key(parent, name, occurrence, siblings)
-    self.comments(indent, false)
+    let after_name = self.cursor
+    self.cursor = self.next_non_comment()
+    let before_colon = self.cursor
     let colon = self.more(":")
-    self.comments(indent, false)
+    let after_colon = self.cursor
+    self.cursor = self.next_non_comment()
     let message = self.next_text() == "{" || self.next_text() == "<"
+    if name.contains("/") && !message {
+      raise self.error("expected a message for Any field \{name}")
+    }
     let mut lookahead = self.cursor + 1
     while lookahead < self.tokens.length() &&
           self.tokens[lookahead].kind is Comment {
@@ -355,7 +427,31 @@ fn Parser::fields(
     guard message || colon || messages else {
       raise self.error("expected ':' after \{path.render()}")
     }
-    self.value(name + (if message { " " } else { ": " }), path, depth, false)
+    let header = if message { display } else { display + ":" }
+    let prefix = if after_name != before_colon || self.cursor != after_colon {
+      let keep_colon = colon &&
+        after_name < before_colon &&
+        self.cursor > after_colon &&
+        self.tokens[after_colon].text.trim_end() == disable_directive
+      self.lines.push(indent + (if keep_colon { display } else { header }))
+      self.cursor = after_name
+      self.comments(indent + "  ", true)
+      if colon {
+        self.cursor += 1
+        if keep_colon {
+          self.lines.push(indent + ":")
+        }
+        self.comments(indent + "  ", keep_colon || after_name == before_colon)
+      }
+      if message || self.next_text() == "[" {
+        ""
+      } else {
+        "  "
+      }
+    } else {
+      header + " "
+    }
+    self.value(prefix, path, depth, false)
     ignore(self.separator(indent, in_list=false))
   }
   if !end.is_empty() {
@@ -371,16 +467,18 @@ fn parse_tokens(input : Array[Char]) -> Parser raise SyntaxError {
 }
 
 ///|
+let disable_directive = "# txtpbfmt: disable"
+
+///|
 fn disabled(source : String) -> Bool {
-  let directive = "# txtpbfmt: disable"
-  if !source.contains(directive) {
+  if !source.contains(disable_directive) {
     return false
   }
   // Match the lexer's leading BOM and LF, CRLF or bare CR line boundaries.
   let content = source.strip_prefix("\uFEFF").unwrap_or(source[:])
   for chunk in content.split("\r") {
     for line in chunk.split("\n") {
-      if line.trim() == directive {
+      if line.trim() == disable_directive {
         return true
       }
     }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from itertools import product
 from pathlib import Path
 import json
 import subprocess
@@ -40,7 +41,7 @@ if not BINARY.is_file():
     raise SystemExit(f"Build the selected CLI first. Missing file {BINARY}")
 
 
-from google.protobuf import descriptor_pb2, text_format
+from google.protobuf import any_pb2, descriptor_pb2, text_format, wrappers_pb2
 
 
 def read_message(source):
@@ -76,7 +77,53 @@ def verify_stdin():
     assert run("set-string", "-", "name", "-", data=data) == long_text.replace("'a'", '"-"')
 
 
+def verify_comment_positions():
+    # Combine gaps around field names, list separators and extension fragments.
+    gaps = [" ", " # normal\n ", " # txtpbfmt: disable\n ", "\n # stand\n "]
+    cases = [f"x{a}:{b}1{c};{d}y: [1{e}, 2]\n" for a, b, c, d, e in product(gaps, repeat=5)]
+    cases += [f"[{a}pkg.{b}name{c}]: 1\n" for a, b, c in product(gaps, repeat=3)]
+    source = "".join(cases)
+    formatted = run("fmt", "-", data=source.encode())
+    assert run("fmt", "-", data=formatted.encode()) == formatted
+    assert not any(line.strip() == "# txtpbfmt: disable" for line in formatted.splitlines())
+    for comment in ["# normal", "# stand", "# txtpbfmt: disable"]:
+        assert source.count(comment) == formatted.count(comment)
+
+    def fields(text):
+        return [(item["path"], item["literal"])
+                for item in json.loads(run("fields", "-", data=text.encode()))]
+
+    assert fields(source) == fields(formatted)
+
+
+def verify_any():
+    source = "[ type.googleapis.com / google.protobuf.Int32Value ]:<value:7>\n"
+    target = "[type.googleapis.com/google.protobuf.Int32Value].value"
+    formatted = run("fmt", "-", data=source.encode())
+    assert text_format.Parse(formatted, any_pb2.Any()) == text_format.Parse(source, any_pb2.Any())
+    assert run("get", "-", target, data=formatted.encode()) == "7\n"
+    edited = run("set", "-", target, "9", data=source.encode())
+    assert edited == source.replace("value:7", "value:9")
+    value = wrappers_pb2.Int32Value()
+    assert text_format.Parse(edited, any_pb2.Any()).Unpack(value)
+    assert value.value == 9
+
+
+def verify_diagnostics():
+    invalid = "# 🗺\r\nname: '🛰\\q'\r\n".encode()
+    for args in [("fmt", "-"), ("check", "-"), ("fields", "-"), ("get", "-", "name"),
+                 ("set", "-", "name", "3"), ("set-string", "-", "name", "a")]:
+        run(*args, data=invalid, fail=True, diagnostic="<stdin>:2:9: unknown string escape")
+    run("check", "-", data=b"a: [1,\r2 3]", fail=True,
+        diagnostic="<stdin>:2:3: expected a comma")
+    for invalid in ["01.2", "00f", "09e3", r"'\400'", r"'\uD800'", r"'\U00110000'"]:
+        run("set", "-", "x", invalid, data=b"x: 1\n", fail=True, diagnostic="<stdin>: x:")
+
+
 verify_stdin()
+verify_any()
+verify_diagnostics()
+verify_comment_positions()
 source = """# descriptor fixture
 name:'demo.proto' package:"example"
 message_type:<name:"Entry" field:{name:"count" number:1 type:TYPE_INT32}> # field
@@ -127,6 +174,8 @@ message_type { name:"B"
     assert run("set-many", path, "-", data=patch.read_bytes()) == updated
     run("set-many", "-", "-", fail=True, diagnostic="cannot read both")
     run("set-many", path, "-", data=b'{"name":"1","name":"2"}', fail=True)
+    run("set-many", path, "-", data=br'{"name":"1","\u006eame":"2"}',
+        fail=True, diagnostic="<stdin>: Duplicate key")
     expected.message_type[1].field[1].number = 7
     expected.dependency[0] = "other.proto"
     assert read_message(updated) == expected
