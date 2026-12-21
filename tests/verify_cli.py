@@ -141,6 +141,29 @@ def verify_check_batch(directory):
     assert bad.read_bytes() == b"node {\n  id: 3\n"
 
 
+def verify_project_examples():
+    cluster = ROOT / "examples/cluster.textproto"
+    patch = ROOT / "examples/update.json"
+    service = ROOT / "examples/service.textproto"
+    compact = ROOT / "examples/compact.pbtxt"
+    before = {path: path.read_bytes() for path in (cluster, patch, service, compact)}
+    assert run("check", service) == "OK\n"
+    run("check", compact, fail=True, diagnostic=f"{compact}:2:7: formatting differs")
+    formatted = run("fmt", compact)
+    assert run("check", "-", data=formatted.encode()) == "OK\n"
+    assert run("get", cluster, "server[1].port") == "8081\n"
+    result = run("set-many", cluster, patch)
+    expected = (before[cluster].decode().replace('"canary"', '"staging"')
+                .replace("8081", "9443").replace('"dev"', '"qa"'))
+    assert result == expected and "# staging only" in result
+    values = json.loads(run("fields", "-", data=result.encode()))
+    actual = {field["path"]: field["literal"] for field in values}
+    assert actual["server[0].host"] == '"gateway"' and actual["server[0].port"] == "8080"
+    assert all(actual[k] == v for k, v in json.loads(before[patch]).items())
+    assert all(path.read_bytes() == data for path, data in before.items())
+
+
+verify_project_examples()
 verify_stdin()
 verify_any()
 verify_diagnostics()
