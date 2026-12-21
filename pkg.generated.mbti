@@ -8,11 +8,17 @@ import {
 // Values
 pub fn check(String) -> Position? raise SyntaxError
 
-pub fn fields(String) -> Array[Field] raise
+pub fn fields(String) -> Array[Field] raise SyntaxError
 
 pub fn format(String) -> String raise SyntaxError
 
 pub fn get_scalar(String, String) -> String raise
+
+pub fn parse(String) -> Document raise SyntaxError
+
+pub fn parse_patch(String) -> Map[String, String] raise EditError
+
+pub fn quote_string(String) -> String
 
 pub fn set_many(String, Map[String, String]) -> String raise
 
@@ -21,12 +27,25 @@ pub fn set_scalar(String, String, String) -> String raise
 pub fn set_string(String, String, String) -> String raise
 
 // Errors
+pub(all) suberror EditError {
+  EditingDisabled
+  MissingField(String)
+  InvalidPatch(String)
+  InvalidReplacement(String, String)
+}
+pub impl Show for EditError
+
 pub(all) suberror SyntaxError {
   SyntaxError(Position, String)
 }
 pub impl Show for SyntaxError
 
 // Types and methods
+type Document
+pub fn Document::fields(Self) -> Array[Field]
+pub fn Document::get_scalar(Self, String) -> String raise EditError
+pub fn Document::set_many(Self, Map[String, String]) -> String raise EditError
+
 #derive(@json.ToJson)
 pub struct Field {
   path : String

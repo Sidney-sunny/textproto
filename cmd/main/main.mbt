@@ -30,21 +30,6 @@ fn input_label(path : String) -> String {
 }
 
 ///|
-fn patch_values(text : String) -> Map[String, String] raise {
-  guard @json.parse(text, reject_duplicate_keys=true) is Object(obj) else {
-    fail("expected a JSON object mapping field paths to literal strings")
-  }
-  let values = Map([])
-  for path, literal in obj {
-    guard literal is String(value) else {
-      fail("\{path}: write the TextProto literal as a JSON string")
-    }
-    values[path] = value
-  }
-  values
-}
-
-///|
 async fn run(args : ArrayView[String]) -> Unit {
   match args {
     [] | ["--help"] | ["-h"] | ["help"] => println(usage)
@@ -69,9 +54,18 @@ async fn run(args : ArrayView[String]) -> Unit {
       )
     ["set-many", path, patch] => {
       guard path != "-" || patch != "-" else {
-        fail("set-many cannot read both FILE and PATCH.json from stdin")
+        @stdio.stderr.text.write(
+          "set-many cannot read both FILE and PATCH.json from stdin\n",
+        )
+        @env.exit(1)
       }
-      let values = patch_values(read_input(patch))
+      let values = @textproto.parse_patch(read_input(patch)) catch {
+        @textproto.InvalidPatch(message) => {
+          @stdio.stderr.text.write("\{input_label(patch)}: \{message}\n")
+          @env.exit(1)
+        }
+        err => raise err
+      }
       @stdio.stdout.text.write(@textproto.set_many(read_input(path), values))
     }
     ["set", path, field, value] =>
@@ -97,6 +91,13 @@ async fn main {
       @stdio.stderr.text.write(
         "\{input_label(args[1])}:\{pos.line}:\{pos.column}: \{message}\n",
       )
+      @env.exit(1)
+    }
+    @textproto.MissingField(_)
+    | @textproto.EditingDisabled
+    | @textproto.InvalidReplacement(_, _)
+    | @textproto.InvalidPatch(_) as err => {
+      @stdio.stderr.text.write("\{input_label(args[1])}: \{err}\n")
       @env.exit(1)
     }
     err => {

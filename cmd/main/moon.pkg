@@ -1,7 +1,6 @@
 import {
   "Sidney-sunny/textproto",
   "moonbitlang/core/env",
-  "moonbitlang/core/json",
   "moonbitlang/core/async/stdio",
   "moonbitlang/core/async/fs",
 }

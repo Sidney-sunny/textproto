@@ -128,3 +128,111 @@ test "a sign and numeric literal allow comments between lexical tokens" {
     (Some(@textproto.format("f: - # no digits")) catch { _ => None }) is None,
   )
 }
+
+///|
+test "documents support independent lookups and edits against the same source" {
+  let source = "server{port:1} server{port:2} # 🛰\r\nlabels:['a','b']"
+  let doc = @textproto.parse(source)
+  assert_eq(doc.get_scalar("server[1].port"), "2")
+  let fields = doc.fields()
+  assert_eq(
+    fields.map(fn(f) { f.path }).join(","),
+    "server[0].port,server[1].port,labels[0],labels[1]",
+  )
+  fields.clear()
+  assert_eq(doc.fields().length(), 4)
+  let json =
+    #|{"labels[1]":"\"qa\"","server[1].port":"9443"}
+  let patch = @textproto.parse_patch(json)
+  let updated = doc.set_many(patch)
+  assert_eq(
+    updated, "server{port:1} server{port:9443} # 🛰\r\nlabels:['a',\"qa\"]",
+  )
+  assert_eq(updated, @textproto.set_many(source, patch))
+  assert_eq(doc.get_scalar("server[1].port"), "2")
+  assert_eq(doc.get_scalar("labels[1]"), "'b'")
+  assert_eq(
+    doc.set_many(Map([("labels[0]", "'c'")])),
+    source.replace(old="'a'", new="'c'"),
+  )
+}
+
+///|
+test "parse_patch rejects duplicate decoded keys and non-string or empty patches" {
+  for
+    invalid in [
+      "[]", "null", "{}", "{\"p\":3}", "{\"p\":false}", "{\"p\":{}}", "{\"p\":\"1\",\"\\u0070\":\"2\"}",
+      "{\"p\":\"1\"",
+    ] {
+    let rejected = try {
+      ignore(@textproto.parse_patch(invalid))
+      false
+    } catch {
+      @textproto.InvalidPatch(_) => true
+      _ => false
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
+test "rejected edits name their field and leave the document unchanged" {
+  let doc = @textproto.parse("x: 1 x: 2 y: 'ok'")
+  for
+    value in [
+      "", "'\\uD800'", "\uFEFF13", "1 y: true", "[]", "3 # note", "01.2",
+    ] {
+    let rejected = try {
+      ignore(doc.set_many(Map([("x[1]", "7"), ("y", value)])))
+      false
+    } catch {
+      @textproto.InvalidReplacement("y", _) => true
+      _ => false
+    }
+    assert_true(rejected)
+  }
+  let missing = try {
+    ignore(doc.get_scalar("x"))
+    false
+  } catch {
+    @textproto.MissingField("x") => true
+    _ => false
+  }
+  assert_true(missing)
+  assert_eq(doc.get_scalar("x[1]"), "2")
+  assert_eq(doc.get_scalar("y"), "'ok'")
+}
+
+///|
+test "replacing a quoted token cannot merge with the next field name" {
+  let source = "a:'x'b:2"
+  assert_eq(@textproto.set_string(source, "a", "ok"), "a:\"ok\"b:2")
+  assert_true(
+    (Some(@textproto.set_scalar(source, "a", "7")) catch { _ => None }) is None,
+  )
+  assert_eq(@textproto.set_scalar("a:'x'[ext]:2", "a", "7"), "a:7[ext]:2")
+}
+
+///|
+test "plain text quoting is safe inside a batch" {
+  let text = "a🛰/\"\\\n\t\r\u0000#b"
+  let literal = @textproto.quote_string(text)
+  let updated = @textproto.parse("x: 1").set_many(Map([("x", literal)]))
+  assert_eq(updated, @textproto.set_string("x: 1", "x", text))
+  assert_eq(@textproto.get_scalar(updated, "x"), literal)
+  assert_eq(literal, "\"a🛰/\\\"\\\\\\n\\t\\r\\u0000#b\"")
+}
+
+///|
+test "a disabled document is readable but rejects batch edits" {
+  let doc = @textproto.parse("# txtpbfmt: disable\nn:3")
+  assert_eq(doc.get_scalar("n"), "3")
+  let rejected = try {
+    ignore(doc.set_many(Map([("n", "4")])))
+    false
+  } catch {
+    @textproto.EditingDisabled => true
+    _ => false
+  }
+  assert_true(rejected)
+}

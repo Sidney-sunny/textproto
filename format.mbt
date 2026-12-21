@@ -28,7 +28,6 @@ fn FieldPath::render(self : FieldPath) -> String {
 
 ///|
 priv struct Span {
-  path : FieldPath
   line : Int32
   start : Int32
   end : Int32
@@ -41,7 +40,7 @@ priv struct Parser {
   tokens : Array[Token]
   mut cursor : Int32
   lines : Array[String]
-  scalars : Array[Span]
+  scalars : Array[(FieldPath, Span)]
 }
 
 ///|
@@ -236,13 +235,17 @@ fn Parser::scalar(
     }
     _ => raise syntax_error(self.input, token.start, "expected a scalar")
   }
-  self.scalars.push(Span::{
-    path,
-    line: token.line,
-    start: token.start,
-    end: self.tokens[self.cursor - 1].end,
-    gaps,
-  })
+  self.scalars.push(
+    (
+      path,
+      Span::{
+        line: token.line,
+        start: token.start,
+        end: self.tokens[self.cursor - 1].end,
+        gaps,
+      },
+    ),
+  )
   output.to_string()
 }
 

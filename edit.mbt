@@ -8,93 +8,123 @@ pub struct Field {
 }
 
 ///|
+/// An immutable snapshot indexed by scalar path. Methods always refer to
+/// this source, even after returning an edited string.
+struct Document {
+  input : Array[Char]
+  index : Map[String, Span]
+  editing_disabled : Bool
+}
+
+///|
+/// Parse once for repeated lookups or several independent edits.
+pub fn parse(source : String) -> Document raise SyntaxError {
+  let input = source.to_array()
+  let parser = parse_tokens(input)
+  let index = Map([])
+  // Sibling counts are final now. Map iteration retains insertion order.
+  for (path, span) in parser.scalars {
+    index[path.render()] = span
+  }
+  { input, index, editing_disabled: disabled(source), }
+}
+
+///|
 /// Return scalar values in source order, preserving their original spelling.
-pub fn fields(source : String) -> Array[Field] raise {
-  let chars = source.to_array()
-  parse_tokens(chars).scalars.map(fn(span) {
-    Field::{
-      path: span.path.render(),
-      literal: String::from_array(chars[span.start:span.end]),
+pub fn Document::fields(self : Document) -> Array[Field] {
+  let result = []
+  for path, span in self.index {
+    result.push(Field::{
+      path,
+      literal: String::from_array(self.input[span.start:span.end]),
       line: span.line,
-    }
-  })
-}
-
-///|
-fn missing_field(path : String) -> String {
-  "no unique scalar at \{path}. Use fields to find repeated names and zero-based indices"
-}
-
-///|
-pub fn get_scalar(source : String, path : String) -> String raise {
-  let chars = source.to_array()
-  for span in parse_tokens(chars).scalars {
-    if span.path.render() == path {
-      return String::from_array(chars[span.start:span.end])
-    }
-  }
-  fail(missing_field(path))
-}
-
-///|
-/// Validate a scalar in isolation so the argument cannot introduce another field.
-fn validated_scalar(value : String) -> String raise {
-  let clean = value.trim().to_owned()
-  let parser = Parser::new(clean.to_array())
-  guard !parser.tokens.any(fn(t) { t.kind is Comment }) else {
-    fail("a replacement cannot add comments")
-  }
-  ignore(parser.scalar(Root, ""))
-  guard parser.cursor == parser.tokens.length() else {
-    fail("provide exactly one scalar value")
-  }
-  clean
-}
-
-///|
-/// Replace existing literals in one pass. Validate every requested path before
-/// returning anything, and preserve all surrounding comments and whitespace.
-pub fn set_many(
-  source : String,
-  replacements : Map[String, String],
-) -> String raise {
-  guard !disabled(source) else { fail("file has a txtpbfmt disable directive") }
-  guard !replacements.is_empty() else {
-    fail("provide at least one replacement")
-  }
-  let chars = source.to_array()
-  let parser = parse_tokens(chars)
-  let pending = replacements.copy()
-  let output = StringBuilder()
-  let mut offset = 0
-  for span in parser.scalars {
-    let path = span.path.render()
-    if pending.get(path) is Some(value) {
-      let clean = validated_scalar(value) catch {
-        err => fail("\{path}: \{err}")
-      }
-      output.write_string(String::from_array(chars[offset:span.start]))
-      for gap in span.gaps {
-        output.write_string(String::from_array(chars[gap.0:gap.1]))
-      }
-      output.write_string(clean)
-      offset = span.end
-      pending.remove(path)
-    }
-  }
-  for path in pending.keys() {
-    fail(missing_field(path))
-  }
-  output.write_string(String::from_array(chars[offset:]))
-  let result = output.to_string()
-  let after = parse_tokens(result.to_array())
-  guard after.scalars.length() == parser.scalars.length() else {
-    fail("replacement changes token boundaries")
+    })
   }
   result
 }
 
 ///|
+/// List the scalar paths and original literals in source order.
+pub fn fields(source : String) -> Array[Field] raise SyntaxError {
+  parse(source).fields()
+}
+
+///|
+/// Read one exact path. A repeated name without its index is ambiguous.
+pub fn Document::get_scalar(
+  self : Document,
+  path : String,
+) -> String raise EditError {
+  guard self.index.get(path) is Some(span) else { raise MissingField(path) }
+  String::from_array(self.input[span.start:span.end])
+}
+
+///|
+/// Read the original TextProto literal, including its quotes if present.
+pub fn get_scalar(source : String, path : String) -> String raise {
+  parse(source).get_scalar(path)
+}
+
+///|
+/// Validate all edits against the same snapshot, then splice in source order.
+/// A quoted value can touch the next field name. Replacing it with a bare
+/// word would join the two tokens, so reject that edit before writing.
+pub fn Document::set_many(
+  self : Document,
+  replacements : Map[String, String],
+) -> String raise EditError {
+  guard !self.editing_disabled else { raise EditingDisabled }
+  guard !replacements.is_empty() else {
+    raise InvalidPatch("provide at least one replacement")
+  }
+  let edits = []
+  for path, value in replacements {
+    guard self.index.get(path) is Some(span) else { raise MissingField(path) }
+    let clean = validated_scalar(path, value)
+    if span.end < self.input.length() &&
+      (
+        self.input[span.end].is_ascii_alphabetic() ||
+        self.input[span.end] == '_'
+      ) &&
+      !clean.has_suffix("'") &&
+      !clean.has_suffix("\"") {
+      raise InvalidReplacement(
+        path, "replacement would merge with the next field",
+      )
+    }
+    edits.push((span, clean))
+  }
+  edits.sort_by_key(fn(edit) { edit.0.start })
+  let output = StringBuilder()
+  let mut offset = 0
+  for (span, clean) in edits {
+    output.write_string(String::from_array(self.input[offset:span.start]))
+    for gap in span.gaps {
+      output.write_string(String::from_array(self.input[gap.0:gap.1]))
+    }
+    output.write_string(clean)
+    offset = span.end
+  }
+  output.write_string(String::from_array(self.input[offset:]))
+  let result = output.to_string()
+  guard !disabled(result) else {
+    raise InvalidPatch("edit would activate a txtpbfmt disable directive")
+  }
+  result
+}
+
+///|
+/// Apply one or more scalar replacements without reformatting other text.
+pub fn set_many(
+  source : String,
+  replacements : Map[String, String],
+) -> String raise {
+  guard !disabled(source) else { raise EditingDisabled }
+  parse(source).set_many(replacements)
+}
+
+///|
+/// Replace one literal with a TextProto scalar, preserving surrounding text.
 pub fn set_scalar(
   source : String,
   path : String,
@@ -104,10 +134,17 @@ pub fn set_scalar(
 }
 
 ///|
+/// Quote plain text as a TextProto string for use in a patch.
+pub fn quote_string(value : String) -> String {
+  Json::string(value).stringify(escape_slash=false)
+}
+
+///|
+/// Replace a scalar with quoted, escaped plain text.
 pub fn set_string(
   source : String,
   path : String,
   value : String,
 ) -> String raise {
-  set_scalar(source, path, Json::string(value).stringify(escape_slash=false))
+  set_scalar(source, path, quote_string(value))
 }
