@@ -2,7 +2,7 @@
 let usage =
   #|MoonTextProto — edit a Text Format file on stdout
   #|  fmt FILE                          Format with two-space indentation
-  #|  check FILE                        Report the first formatting difference
+  #|  check FILE [FILE ...]             Report the first problem per file
   #|  fields FILE                       List scalar paths, literals and lines as JSON
   #|  get FILE PATH                     Print the original literal for one path
   #|  set-many FILE PATCH.json          Apply a JSON object of path to literal string
@@ -30,23 +30,60 @@ fn input_label(path : String) -> String {
 }
 
 ///|
-async fn run(args : ArrayView[String]) -> Unit {
-  match args {
-    [] | ["--help"] | ["-h"] | ["help"] => println(usage)
-    ["fmt", path] =>
-      @stdio.stdout.text.write(@textproto.format(read_input(path)))
-    ["check", path] => {
-      if @textproto.check(read_input(path)) is Some({ line, column, }) {
-        @stdio.stderr.text.write(
-          "\{input_label(path)}:\{line}:\{column}: formatting differs, run fmt\n",
-        )
+fn check_diagnostic(path : String, source : String) -> String? {
+  let label = input_label(path)
+  let problem = @textproto.check(source) catch {
+    @textproto.SyntaxError(pos, message) =>
+      return Some("\{label}:\{pos.line}:\{pos.column}: \{message}")
+  }
+  match problem {
+    None => None
+    Some({ line, column, }) =>
+      Some("\{label}:\{line}:\{column}: formatting differs, run fmt")
+  }
+}
+
+///|
+/// Keep going after a file error, and never mix an OK with a failing batch.
+async fn check_files(paths : ArrayView[String]) -> Unit {
+  let mut stdin_seen = false
+  for path in paths {
+    if path == "-" {
+      guard !stdin_seen else {
+        @stdio.stderr.text.write("check can read stdin only once\n")
         @env.exit(1)
       }
-      println("OK")
+      stdin_seen = true
     }
+  }
+  let mut failed = false
+  for path in paths {
+    let problem = check_diagnostic(path, read_input(path)) catch {
+      err => Some("\{input_label(path)}: \{err}")
+    }
+    if problem is Some(message) {
+      @stdio.stderr.text.write(message + "\n")
+      failed = true
+    }
+  }
+  if failed {
+    @env.exit(1)
+  }
+  @stdio.stdout.text.write("OK\n")
+}
+
+///|
+async fn run(args : ArrayView[String]) -> Unit {
+  match args {
+    [] | ["--help"] | ["-h"] | ["help"] =>
+      @stdio.stdout.text.write(usage + "\n")
+    ["fmt", path] =>
+      @stdio.stdout.text.write(@textproto.format(read_input(path)))
+    ["check", _, ..] => check_files(args[1:])
     ["fields", path] =>
-      println(
-        ToJson::to_json(@textproto.fields(read_input(path))).stringify(indent=2),
+      @stdio.stdout.text.write(
+        ToJson::to_json(@textproto.fields(read_input(path))).stringify(indent=2) +
+        "\n",
       )
     ["get", path, field] =>
       @stdio.stdout.text.write(

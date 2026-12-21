@@ -24,9 +24,15 @@ def process(*args, cwd=ROOT, data=b"", fail=False, diagnostic=None):
     result = subprocess.run([str(arg) for arg in args], cwd=cwd, input=data,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=45, check=False)
+    messages = [diagnostic] if isinstance(diagnostic, str) else diagnostic or []
+    remaining = result.stderr
+    for message in messages:
+        _, matched, remaining = remaining.partition(message.encode())
+        if not matched:
+            raise AssertionError((args, message, result.stderr[:700]))
     if (result.returncode != (1 if fail else 0)
             or (fail and (result.stdout or not result.stderr))
-            or (diagnostic and diagnostic.encode() not in result.stderr)):
+            or (not fail and result.stderr)):
         raise AssertionError((args, result.returncode,
                               result.stderr.decode("utf-8", "replace")[:700],
                               result.stdout.decode("utf-8", "replace")[:350]))
@@ -120,6 +126,21 @@ def verify_diagnostics():
         run("set", "-", "x", invalid, data=b"x: 1\n", fail=True, diagnostic="<stdin>: x:")
 
 
+def verify_check_batch(directory):
+    good = directory / "formatted.pbtxt"
+    bad = directory / "invalid.txtpb"
+    missing = directory / "missing.textproto"
+    good.write_bytes(b"name: 'ok'\n")
+    bad.write_bytes(b"node {\n  id: 3\n")
+    assert run("check", good, "-", data=b"x: 2\n") == "OK\n"
+    run("check", good, missing, "-", bad, good, data=b"y:1", fail=True, diagnostic=[
+        f"{missing}:", "<stdin>:1:3: formatting differs", f"{bad}:3:1: missing closing }}",
+    ])
+    run("check", "-", good, "-", fail=True, diagnostic="stdin only once")
+    assert good.read_bytes() == b"name: 'ok'\n"
+    assert bad.read_bytes() == b"node {\n  id: 3\n"
+
+
 verify_stdin()
 verify_any()
 verify_diagnostics()
@@ -131,6 +152,7 @@ dependency:["one.proto","two.proto"]
 syntax:"proto3"
 """
 with tempfile.TemporaryDirectory(prefix="textproto-") as temp:
+    verify_check_batch(Path(temp))
     path = Path(temp) / "original.textproto"
     path.write_bytes(source.encode())
     expected = read_message(source)
