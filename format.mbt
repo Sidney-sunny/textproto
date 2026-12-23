@@ -41,6 +41,8 @@ priv struct Span {
   start : Int32
   end : Int32
   gaps : Array[(Int32, Int32)]
+  // Number of preserved comment gaps to write before the replacement.
+  gaps_before : Int32
 }
 
 ///|
@@ -274,16 +276,34 @@ fn Parser::scalar_text(self : Parser, start : Int32, indent : String) -> String 
 fn Parser::scalar_span(self : Parser, start : Int32) -> Span {
   let first = self.tokens[start]
   let gaps = []
+  let mut anchor = None
   let mut last = start
   for i in (start + 1)..<self.cursor {
     if !(self.tokens[i].kind is Comment) {
       if last + 1 < i {
+        // Removing the preceding piece must not turn an inline marker into
+        // a standalone directive. The first gap may still follow a colon,
+        // opening bracket or comma on the same line.
+        let has_prefix = gaps.is_empty() &&
+          start > 0 &&
+          self.tokens[start - 1].line == first.line
+        let needs_value = !has_prefix &&
+          self.tokens[last + 1].text.trim_end() == disable_directive
+        if needs_value && anchor is None {
+          anchor = Some(gaps.length())
+        }
         gaps.push((self.tokens[last].end, self.tokens[i].start))
       }
       last = i
     }
   }
-  { line: first.line, start: first.start, end: self.tokens[last].end, gaps, }
+  {
+    line: first.line,
+    start: first.start,
+    end: self.tokens[last].end,
+    gaps,
+    gaps_before: anchor.unwrap_or(gaps.length()),
+  }
 }
 
 ///|

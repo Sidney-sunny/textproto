@@ -51,7 +51,7 @@ fn quoted(chars : Array[Char], start : Int32) -> Int32 raise SyntaxError {
       continue
     }
     let width = match code {
-      'x' | 'X' => 2
+      'x' => 2
       'u' => 4
       'U' => 8
       _ => raise syntax_error(chars, escape, "unknown string escape")

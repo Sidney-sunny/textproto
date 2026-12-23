@@ -249,3 +249,48 @@ test "preserve multiple comment gaps in a batch without copying plain gaps" {
   assert_eq(@textproto.get_scalar(formatted, "a"), "'new'")
   assert_eq(@textproto.get_scalar(formatted, "b"), "4")
 }
+
+///|
+test "an inline disable comment stays inline when the preceding token is replaced" {
+  let source = "name:\r\n  'one' # txtpbfmt: disable\r\n  'two'\r\nport: 80\r\n"
+  let result = @textproto.set_string(source, "name", "new")
+  assert_eq(
+    result, "name:\r\n  \"new\" # txtpbfmt: disable\r\n  \r\nport: 80\r\n",
+  )
+  assert_eq(@textproto.get_scalar(result, "name"), "\"new\"")
+  assert_eq(
+    @textproto.set_scalar(result, "port", "443"),
+    result.replace(old="80", new="443"),
+  )
+  let split = "name:'a' # keep\n 'b' # txtpbfmt: disable\n 'c'\nids:[\n - # txtpbfmt: disable\n 3,4]"
+  let edited = @textproto.set_many(
+    split,
+    Map([("ids[0]", "5"), ("name", "'ok'")]),
+  )
+  assert_eq(
+    edited, "name: # keep\n 'ok' # txtpbfmt: disable\n \nids:[\n 5 # txtpbfmt: disable\n ,4]",
+  )
+  assert_eq(@textproto.get_scalar(edited, "ids[0]"), "5")
+  assert_eq(@textproto.get_scalar(edited, "ids[1]"), "4")
+  assert_eq(@textproto.get_scalar(edited, "name"), "'ok'")
+  assert_true(@textproto.check(@textproto.format(edited)) is None)
+}
+
+///|
+test "batch validation distinguishes hexadecimal escapes from literal backslashes" {
+  let doc = @textproto.parse("port:80 label:'old'")
+  let failed = try {
+    ignore(doc.set_many(Map([("port", "443"), ("label", "'\\X41'")])))
+    false
+  } catch {
+    @textproto.InvalidReplacement("label", _) => true
+    _ => false
+  }
+  assert_true(failed)
+  assert_eq(doc.get_scalar("port"), "80")
+  assert_eq(doc.set_many(Map([("label", "'\\x41'")])), "port:80 label:'\\x41'")
+  assert_eq(
+    @textproto.set_string("label:0", "label", "\\X41"),
+    "label:\"\\\\X41\"",
+  )
+}

@@ -81,7 +81,8 @@ pub fn Document::set_many(
   for path, value in replacements {
     guard self.index.get(path) is Some(span) else { raise MissingField(path) }
     let clean = validated_scalar(path, value)
-    if span.end < self.input.length() &&
+    if span.gaps_before == span.gaps.length() &&
+      span.end < self.input.length() &&
       (
         self.input[span.end].is_ascii_alphabetic() ||
         self.input[span.end] == '_'
@@ -99,10 +100,13 @@ pub fn Document::set_many(
   let mut offset = 0
   for (span, clean) in edits {
     output.write_string(String::from_array(self.input[offset:span.start]))
-    for gap in span.gaps {
+    for gap in span.gaps[:span.gaps_before] {
       output.write_string(String::from_array(self.input[gap.0:gap.1]))
     }
     output.write_string(clean)
+    for gap in span.gaps[span.gaps_before:] {
+      output.write_string(String::from_array(self.input[gap.0:gap.1]))
+    }
     offset = span.end
   }
   output.write_string(String::from_array(self.input[offset:]))
