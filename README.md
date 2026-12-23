@@ -4,7 +4,7 @@
 
 ## 在 MoonBit 项目中使用
 
-在使用方的模块根目录添加 [Sidney-sunny/textproto](https://mooncakes.io/docs/Sidney-sunny/textproto)，以下示例适用于 `0.1.0`。
+在使用方的模块根目录添加 [Sidney-sunny/textproto](https://mooncakes.io/docs/Sidney-sunny/textproto)，以下示例已在 `0.1.1` 上验证。
 
 ```sh
 moon add Sidney-sunny/textproto
@@ -57,7 +57,21 @@ moon run cmd/main -- get examples/cluster.textproto 'server[1].port'
 moon run cmd/main -- set-many examples/cluster.textproto examples/update.json
 ```
 
-`check` 输出 `OK`。第三条只将 `8080` 改成 `8443`，同行的 `# public listener` 仍在。第四条把第二个标签替换为带引号的字符串。最后三条先列出可编辑路径，再读出 `8081`，最后将第二台服务器改为 `staging` 和 `9443`，并把第二个标签更新为 `qa`。
+`check` 输出 `OK`。第三条只将 `8080` 改成 `8443`，同行的 `# public listener` 仍在。第四条把第二个标签替换为带引号的字符串。
+
+最后三条命令使用同一份[集群配置](examples/cluster.textproto)。`fields` 列出六个标量，其中 `server[1].port` 位于第 8 行，`get` 读出 `8081`。应用[补丁](examples/update.json)后，输出中的三处变动如下。
+
+```diff
+-  host: "canary"  # staging only
+-  port: 8081
++  host: "staging"  # staging only
++  port: 9443
+ }
+-labels: ["local", "dev"]
++labels: ["local", "qa"]
+```
+
+第一台服务器仍为 `gateway:8080`，原文件保持不变。
 
 ## 管道输入
 
@@ -100,14 +114,16 @@ moon run cmd/main -- check examples/service.textproto examples/compact.pbtxt
 - `fmt` 采用两格缩进和 LF 换行，保留字段顺序与注释内容，把尖括号消息统一为花括号。注释位置和换行可能随格式化调整。`check` 要求输入与本工具输出完全相同。
 - `fields` 按文件顺序输出 `path`、原始字面量 `literal` 及从 1 开始的行号 `line`。`get` 输出原始字面量，字符串包含引号。单个字段直接用字段名，重复字段及显式列表从 0 编号。例如 `server[1].port` 指向第二个同名消息。如果同名字段又是列表，可用 `row[0][1].x` 区分出现次序和列表位置。
 - `set` 接收一项 TextProto 标量，`set-string` 给普通文本加引号并转义。`set-many` 读取一个 JSON 对象，键为字段路径，值为包含 TextProto 字面量的 JSON 字符串。例如 `{"port":"443","enabled":"true"}`。字符串的写法见 [示例补丁](examples/update.json)。
-- 定点修改保留原有换行与周边注释。相邻引号拼接出的字符串可作为一个值读取。替换多段标量时，内部注释会保留在新值前面。遇到路径缺失、下标歧义、JSON 重复键或无效替换，整次操作不输出修改结果。
+- 定点修改保留原有换行与周边注释。相邻引号拼接出的字符串可作为一个值读取。替换多段标量时，内部注释通常移到新值前面。若这会使同行的禁用标记独占一行，工具会尝试把新值放在标记前，无法保持标记无效时拒绝整次操作。路径缺失、下标歧义、JSON 重复键或无效替换也会导致整次操作失败，标准输出为空。
 - 扩展名和展开的 `Any` 类型名保留方括号。例如 `[pkg.key]` 和 `detail.[type.googleapis.com/google.protobuf.Int32Value].value`。名称内的空白与注释不参与路径匹配，定点修改仍保留它们。
-- 内置语法解析器不加载 `.proto` 描述符，因此不检查字段是否存在于 schema、枚举范围或类型兼容性。嵌套深度有限制。多位前导零整数按八进制解析，`09`、`01.2`、超出单字节范围的八进制转义和无效 Unicode 码点会被拒绝。
+- 内置语法解析器不加载 `.proto` 描述符，因此不检查字段是否存在于 schema、枚举范围或类型兼容性。嵌套深度有限制。前导零整数按八进制解析，`09`、`01.2`、超出单字节范围的八进制转义和无效 Unicode 码点会被拒绝。十六进制字节转义使用小写 `x`，如 `\x41`。从 `0.1.1` 起拒绝 `\X41`。
 - 单独占一行的 `# txtpbfmt: disable` 会让 `fmt` 原样返回、`check` 通过并阻止定点修改。支持文件开头的 BOM，以及 LF、CRLF 和 CR 换行。字符串内或字段同行的这段文字不会触发禁用。
 
 完整命令帮助可用 `moon run cmd/main -- help` 查看。无效参数或输入返回非零退出码，错误写入标准错误流。
 
 ## 如何验证
+
+[GitHub Actions](https://github.com/Sidney-sunny/textproto/actions/workflows/verify.yml) 在推送到 `main` 和提交拉取请求时运行 Wasm 与 Windows 原生测试。紧凑示例故意保留排版错误。测试先确认 `check` 在第 2 行第 7 列失败，再把 `fmt` 的输出交给 `check`，确认返回 `OK`。
 
 ```sh
 moon check --deny-warn
@@ -116,7 +132,9 @@ moon build --target wasm --deny-warn
 python tests/verify_cli.py
 ```
 
-测试脚本用 Google Protobuf 和 `txtpbfmt` 对照 `FileDescriptorProto` 的消息内容，用官方解析器解包编辑后的 `Any`，还检查 1,088 种注释布局、重复字段定位、批量修改、管道输入、CRLF、多文件诊断和失败时的空输出。运行脚本需要 Python 3、`protobuf` 和 PATH 中的 `txtpbfmt`。日常使用无需安装这些测试工具。装有原生编译器和 Node.js 时，可用 `moon test --target all --deny-warn` 验证四个后端。
+测试脚本为仓库示例构造仅用于验证的消息描述符，让 Google Protobuf 分别读取原文、`fmt` 输出和 `txtpbfmt` 输出，比较字段值、列表和顺序。脚本还对照 `FileDescriptorProto`，解包编辑后的 `Any`，检查 1,088 种注释布局、重复字段定位、批量修改、管道输入、CRLF、多文件诊断和失败时的空输出。
+
+运行脚本需要 Python 3、`protobuf` 和 PATH 中的 `txtpbfmt`。日常使用无需安装这些测试工具。装有原生编译器和 Node.js 时，可用 `moon test --target all --deny-warn` 验证四个后端。
 
 要对照 Windows 原生可执行文件，可再运行以下两条命令。其他系统使用本机生成的可执行文件路径。
 

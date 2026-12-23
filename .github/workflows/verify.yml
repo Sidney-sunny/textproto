@@ -1,0 +1,65 @@
+name: Verify TextProto
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.target }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: wasm
+          - os: windows-2025
+            target: native
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: hustcer/setup-moonbit@31d563abde3bedd3ea78c9c53d4c02fa76e71178 # v1
+        with:
+          version: 1.0.0-rc1+3c0520448
+          core-version: 1.0.0-rc1+3c0520448
+      - name: Check MoonBit
+        run: moon check --target ${{ matrix.target }} --deny-warn
+      - name: Run MoonBit tests
+        run: moon test --target ${{ matrix.target }} --deny-warn
+      - name: Check formatting and public interfaces
+        if: matrix.target == 'wasm'
+        run: |
+          moon info
+          moon fmt
+          git diff --exit-code
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install reference tools
+        shell: pwsh
+        run: |
+          python -m pip install protobuf==7.37.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:GOBIN = Join-Path $env:RUNNER_TEMP 'textproto-tools'
+          go install github.com/protocolbuffers/txtpbfmt/cmd/txtpbfmt@v0.0.0-20261204212908-c14cacc311d3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $env:GOBIN
+      - name: Verify Wasm CLI and configuration examples
+        if: matrix.target == 'wasm'
+        run: |
+          moon build --target wasm --deny-warn
+          python tests/verify_cli.py
+      - name: Verify Windows CLI and configuration examples
+        if: matrix.target == 'native'
+        run: |
+          moon build --target native --release --deny-warn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/verify_cli.py --binary ./_build/native/release/build/cmd/main/main.exe

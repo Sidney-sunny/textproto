@@ -47,11 +47,42 @@ if not BINARY.is_file():
     raise SystemExit(f"Build the selected CLI first. Missing file {BINARY}")
 
 
-from google.protobuf import any_pb2, descriptor_pb2, text_format, wrappers_pb2
+from google.protobuf import (
+    any_pb2, descriptor_pb2, descriptor_pool, message_factory, text_format, wrappers_pb2,
+)
 
 
 def read_message(source):
     return text_format.Parse(source, descriptor_pb2.FileDescriptorProto())
+
+
+def example_schema():
+    """Only the independent oracle needs a schema for the sample configurations."""
+    field = descriptor_pb2.FieldDescriptorProto
+    file = descriptor_pb2.FileDescriptorProto(name="cluster.proto", syntax="proto3")
+    server = file.message_type.add(name="Server")
+    server.field.add(name="host", number=1, type=field.TYPE_STRING)
+    server.field.add(name="port", number=2, type=field.TYPE_UINT32)
+    cluster = file.message_type.add(name="Cluster")
+    cluster.field.add(name="server", number=1, label=field.LABEL_REPEATED,
+                      type=field.TYPE_MESSAGE, type_name=".Server")
+    cluster.field.add(name="labels", number=2, label=field.LABEL_REPEATED, type=field.TYPE_STRING)
+    descriptor = descriptor_pool.DescriptorPool().Add(file)
+    return message_factory.GetMessageClass(descriptor.message_types_by_name["Cluster"])
+
+
+Cluster = example_schema()
+
+
+def check_cluster(source):
+    """Read all three representations with the same independent parser."""
+    expected = text_format.Parse(source, Cluster())
+    formatted = run("fmt", "-", data=source)
+    upstream = process("txtpbfmt", data=source)
+    assert text_format.Parse(formatted, Cluster()) == expected
+    assert text_format.Parse(upstream, Cluster()) == expected
+    assert run("fmt", "-", data=formatted.encode()) == formatted
+    return expected
 
 
 def verify_stdin():
@@ -147,20 +178,75 @@ def verify_project_examples():
     service = ROOT / "examples/service.textproto"
     compact = ROOT / "examples/compact.pbtxt"
     before = {path: path.read_bytes() for path in (cluster, patch, service, compact)}
+    original = check_cluster(before[cluster])
+    check_cluster(before[compact])
+    check_cluster(before[service])
+    rows = json.loads(run("fields", cluster))
+    assert [(v["path"], v["literal"], v["line"]) for v in rows] == [
+        ("server[0].host", '"gateway"', 3), ("server[0].port", "8080", 4),
+        ("server[1].host", '"canary"', 7), ("server[1].port", "8081", 8),
+        ("labels[0]", '"local"', 10), ("labels[1]", '"dev"', 10),
+    ]
+    assert run("get", cluster, "server[1].port") == "8081\n"
+    print("PASS: fields and get locate server[1].port = 8081 on line 8")
     assert run("check", service) == "OK\n"
     run("check", compact, fail=True, diagnostic=f"{compact}:2:7: formatting differs")
     formatted = run("fmt", compact)
+    assert formatted == (
+        '# 站点配置\nserver {\n  host: "localhost"\n  port: 8080\n}  # keep\n'
+        'labels: [\n  "blue",\n  "green"\n]\n'
+    )
     assert run("check", "-", data=formatted.encode()) == "OK\n"
-    assert run("get", cluster, "server[1].port") == "8081\n"
+    print("PASS: check rejects compact.pbtxt at 2:7, then accepts fmt output")
+    changed = run("set", service, "server.port", "8443")
+    assert changed.encode() == before[service].replace(b"8080", b"8443")
+    assert "8443  # public listener" in changed
     result = run("set-many", cluster, patch)
+    assert run("set-many", "-", patch, data=before[cluster]) == result
+    assert run("set-many", cluster, "-", data=before[patch]) == result
+    assert run("get", "-", "server[1].port", data=result.encode()) == "9443\n"
     expected = (before[cluster].decode().replace('"canary"', '"staging"')
                 .replace("8081", "9443").replace('"dev"', '"qa"'))
-    assert result == expected and "# staging only" in result
+    assert result == expected and 'host: "staging"  # staging only' in result
+    original.server[1].host = "staging"
+    original.server[1].port = 9443
+    original.labels[1] = "qa"
+    assert check_cluster(result.encode()) == original
     values = json.loads(run("fields", "-", data=result.encode()))
     actual = {field["path"]: field["literal"] for field in values}
     assert actual["server[0].host"] == '"gateway"' and actual["server[0].port"] == "8080"
     assert all(actual[k] == v for k, v in json.loads(before[patch]).items())
+    print("PASS: set-many updates staging:9443 and qa, retaining gateway:8080 and its neighboring fields")
+    for bad, diagnostic in [
+        ('{"labels[0]":"1","server[2].port":"2"}', "server[2].port"),
+        ('{"labels[0]":"1","server.port":"2"}', "server.port"),
+        ('{"labels[0]":"1","labels[0]":"2"}', "Duplicate key"),
+        ('{"labels[0]":"1","server[1].port":"3 extra:4"}', "server[1].port"),
+        (json.dumps({"server[1].port": "9443", "labels[1]": r"'\X41'"}), "unknown string escape"),
+    ]:
+        run("set-many", cluster, "-", data=bad.encode(), fail=True, diagnostic=diagnostic)
     assert all(path.read_bytes() == data for path, data in before.items())
+
+
+def verify_txtpb(directory):
+    path = directory / "service.txtpb"
+    source = b"server { host:\r\n  'ca' # txtpbfmt: disable\r\n  'nary' port:8081 }\r\n"
+    path.write_bytes(source)
+    new_host = 'test/"east"\\node\n# tag'
+    result = run("set-string", path, "server.host", new_host)
+    assert text_format.Parse(result, Cluster()).server[0].host == new_host
+    assert r'\"east\"\\node\n# tag" # txtpbfmt: disable' in result
+    assert run("set", "-", "server.port", "443", data=result.encode()) == result.replace("8081", "443")
+    assert path.read_bytes() == source
+    protected = b"\xef\xbb\xbf# txtpbfmt: disable\r\n" + source
+    path.write_bytes(protected)
+    assert run("fmt", path).encode() == protected
+    assert run("check", path) == "OK\n"
+    assert run("get", path, "server.port") == "8081\n"
+    run("set", path, "server.port", "3", fail=True, diagnostic="disable directive")
+    run("set-string", path, "server.host", "x", fail=True, diagnostic="disable directive")
+    run("set-many", path, "-", data=b'{"server.port":"3"}', fail=True, diagnostic="disable directive")
+    assert path.read_bytes() == protected
 
 
 verify_project_examples()
@@ -175,6 +261,7 @@ dependency:["one.proto","two.proto"]
 syntax:"proto3"
 """
 with tempfile.TemporaryDirectory(prefix="textproto-") as temp:
+    verify_txtpb(Path(temp))
     verify_check_batch(Path(temp))
     path = Path(temp) / "original.textproto"
     path.write_bytes(source.encode())
