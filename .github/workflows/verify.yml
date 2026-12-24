@@ -34,6 +34,11 @@ jobs:
         run: moon check --target ${{ matrix.target }} --deny-warn
       - name: Run MoonBit tests
         run: moon test --target ${{ matrix.target }} --deny-warn
+      - name: Run library tests on Wasm GC and JavaScript
+        if: matrix.target == 'wasm'
+        run: |
+          moon test --target wasm-gc --deny-warn
+          moon test --target js --deny-warn
       - name: Check formatting and public interfaces
         if: matrix.target == 'wasm'
         run: |

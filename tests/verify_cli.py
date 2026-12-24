@@ -5,6 +5,7 @@ import argparse
 from itertools import product
 from pathlib import Path
 import json
+import re
 import subprocess
 import tempfile
 
@@ -114,7 +115,7 @@ def verify_stdin():
     assert run("set-string", "-", "name", "-", data=data) == long_text.replace("'a'", '"-"')
 
 
-def verify_comment_positions():
+def verify_comment_positions(directory):
     # Combine gaps around field names, list separators and extension fragments.
     gaps = [" ", " # normal\n ", " # txtpbfmt: disable\n ", "\n # stand\n "]
     cases = [f"x{a}:{b}1{c};{d}y: [1{e}, 2]\n" for a, b, c, d, e in product(gaps, repeat=5)]
@@ -131,6 +132,16 @@ def verify_comment_positions():
                 for item in json.loads(run("fields", "-", data=text.encode()))]
 
     assert fields(source) == fields(formatted)
+    path = directory / "comments.txtpb"
+    path.write_bytes(source.encode())
+    assert run("diff", path, "-", data=formatted.encode()) == "{}\n"
+    # Vary only the second element of each two-element list, keeping every gap.
+    changed = formatted.replace("2", "3")
+    patch = run("diff", path, "-", data=changed.encode()).encode()
+    assert json.loads(patch) == {
+        f"y[{i}][1]": {"expect": "2", "value": "3"} for i in range(4**5)
+    }
+    assert run("set-many", path, "-", data=patch) == source.replace("2", "3")
 
 
 def verify_any():
@@ -228,6 +239,60 @@ def verify_project_examples():
     assert all(path.read_bytes() == data for path, data in before.items())
 
 
+def verify_guarded_edits():
+    manifest = (ROOT / "moon.mod").read_text(encoding="utf-8")
+    version = re.search(r'^version = "([^"]+)"$', manifest, re.MULTILINE).group(1)
+    assert run("--version") == f"MoonTextProto {version}\n"
+    cluster = ROOT / "examples/cluster.textproto"
+    staging = ROOT / "examples/staging.textproto"
+    guards = ROOT / "examples/guarded.json"
+    original = {file: file.read_bytes() for file in (cluster, staging, guards)}
+    patch = run("diff", cluster, staging).encode()
+    assert run("diff", "-", staging, data=original[cluster]).encode() == patch
+    assert run("diff", cluster, "-", data=original[staging]).encode() == patch
+    expected = [
+        dict(path="server[1].host", line=7, before='"canary"', after='"staging"'),
+        dict(path="server[1].port", line=8, before="8081", after="9443"),
+        dict(path="labels[1]", line=10, before='"dev"', after='"qa"'),
+    ]
+    assert json.loads(patch) == {
+        c["path"]: dict(expect=c["before"], value=c["after"]) for c in expected
+    }
+    assert json.loads(run("preview", cluster, "-", data=patch)) == expected
+    assert json.loads(run("preview", "-", guards, data=original[cluster])) == expected
+    assert json.loads(run("preview", cluster, ROOT / "examples/update.json")) == expected
+    edited = run("set-many", cluster, "-", data=patch)
+    assert run("set-many", cluster, guards) == edited
+    assert run("set-many", cluster, ROOT / "examples/update.json") == edited
+    assert check_cluster(edited.encode()) == check_cluster(original[staging])
+    assert run("diff", "-", staging, data=edited.encode()) == "{}\n"
+    assert run("preview", cluster, "-", data=b'{"server[1].port":{"expect":"8081"}}').strip() == "[]"
+    assert run("set-many", cluster, "-", data=b'{"server[1].port":{"expect":"8081"}}').encode() == original[cluster]
+    for command in ["preview", "set-many"]:
+        run(command, "-", guards, data=edited.encode(), fail=True,
+            diagnostic="line 7: server[1].host: expected literal does not match")
+        stale = original[cluster].replace(b'"gateway"', b'"different"')
+        run(command, "-", guards, data=stale, fail=True,
+            diagnostic="line 3: server[0].host: expected literal does not match")
+        for bad, diagnostic in [
+            (b'{"labels[1]":"2","server[1].port":{"foo":"443"}}', "unknown patch key"),
+            (b'{"labels[1]":{"value":"1","string":"2"}}', "either value or string"),
+            (br'{"labels[1]":{"expect":"1","\u0065xpect":"2"}}', "Duplicate key"),
+            (b'{"labels[1]":"2","server[1].port":{"value":"4 b:1"}}', "server[1].port"),
+        ]:
+            run(command, cluster, "-", data=bad, fail=True, diagnostic=diagnostic)
+    for command in ["preview", "diff"]:
+        run(command, "-", "-", fail=True, diagnostic="cannot read both")
+    run("diff", cluster, "-", data=b"name: 'broken", fail=True,
+        diagnostic="<stdin>:1:7: unterminated quoted string")
+    run("diff", cluster, "-", data=original[staging] + b"extra {}\n", fail=True,
+        diagnostic=["matching field order", "source ended before target line 14"])
+    run("diff", cluster, "-", data=b"\n\nother: 1\n", fail=True,
+        diagnostic="source line 2, target line 3")
+    assert all(path.read_bytes() == data for path, data in original.items())
+    print("PASS: diff, preview and guarded set-many agree, stale input produces no output")
+
+
 def verify_txtpb(directory):
     path = directory / "service.txtpb"
     source = b"server { host:\r\n  'ca' # txtpbfmt: disable\r\n  'nary' port:8081 }\r\n"
@@ -246,14 +311,15 @@ def verify_txtpb(directory):
     run("set", path, "server.port", "3", fail=True, diagnostic="disable directive")
     run("set-string", path, "server.host", "x", fail=True, diagnostic="disable directive")
     run("set-many", path, "-", data=b'{"server.port":"3"}', fail=True, diagnostic="disable directive")
+    run("preview", path, "-", data=b'{"server.port":"3"}', fail=True, diagnostic="disable directive")
     assert path.read_bytes() == protected
 
 
 verify_project_examples()
+verify_guarded_edits()
 verify_stdin()
 verify_any()
 verify_diagnostics()
-verify_comment_positions()
 source = """# descriptor fixture
 name:'demo.proto' package:"example"
 message_type:<name:"Entry" field:{name:"count" number:1 type:TYPE_INT32}> # field
@@ -261,6 +327,7 @@ dependency:["one.proto","two.proto"]
 syntax:"proto3"
 """
 with tempfile.TemporaryDirectory(prefix="textproto-") as temp:
+    verify_comment_positions(Path(temp))
     verify_txtpb(Path(temp))
     verify_check_batch(Path(temp))
     path = Path(temp) / "original.textproto"

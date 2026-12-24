@@ -5,11 +5,16 @@ let usage =
   #|  check FILE [FILE ...]             Report the first problem per file
   #|  fields FILE                       List scalar paths, literals and lines as JSON
   #|  get FILE PATH                     Print the original literal for one path
-  #|  set-many FILE PATCH.json          Apply a JSON object of path to literal string
+  #|  diff FILE TARGET                  Generate a guarded patch for scalar changes
+  #|  preview FILE PATCH.json           List validated changes without the full file
+  #|  set-many FILE PATCH.json          Apply a literal or guarded JSON patch
   #|  set FILE PATH SCALAR              Use a TextProto scalar, e.g. server.port 8443
   #|  set-string FILE PATH TEXT         Quote TEXT as a string
-  #|Use - to read FILE or PATCH.json from stdin, at most once per command.
+  #|  --version                         Print the installed CLI version
+  #|Use - to read FILE, TARGET or PATCH.json from stdin, at most once per command.
   #|PATH uses zero-based occurrence and list indices, e.g. endpoints[1].port.
+  #|Patch entries accept literal strings or objects with expect, value or string.
+  #|An expect-only entry checks a field without changing it. Empty patches are rejected.
 
 ///|
 async fn read_input(path : String) -> String {
@@ -75,6 +80,7 @@ async fn check_files(paths : ArrayView[String]) -> Unit {
 ///|
 async fn run(args : ArrayView[String]) -> Unit {
   match args {
+    ["--version"] => @stdio.stdout.text.write("MoonTextProto 0.2.0\n")
     [] | ["--help"] | ["-h"] | ["help"] =>
       @stdio.stdout.text.write(usage + "\n")
     ["fmt", path] =>
@@ -89,21 +95,51 @@ async fn run(args : ArrayView[String]) -> Unit {
       @stdio.stdout.text.write(
         @textproto.get_scalar(read_input(path), field) + "\n",
       )
-    ["set-many", path, patch] => {
-      guard path != "-" || patch != "-" else {
+    ["diff", path, target] => {
+      guard path != "-" || target != "-" else {
         @stdio.stderr.text.write(
-          "set-many cannot read both FILE and PATCH.json from stdin\n",
+          "diff cannot read both FILE and TARGET from stdin\n",
         )
         @env.exit(1)
       }
-      let values = @textproto.parse_patch(read_input(patch)) catch {
+      let original = @textproto.parse(read_input(path))
+      let desired = @textproto.parse(read_input(target)) catch {
+        @textproto.SyntaxError(pos, message) => {
+          @stdio.stderr.text.write(
+            "\{input_label(target)}:\{pos.line}:\{pos.column}: \{message}\n",
+          )
+          @env.exit(1)
+        }
+        err => raise err
+      }
+      let output = match original.diff(desired) {
+        None => "{}"
+        Some(patch) => ToJson::to_json(patch).stringify(indent=2)
+      }
+      @stdio.stdout.text.write(output + "\n")
+    }
+    ["set-many" | "preview", path, patch] => {
+      guard path != "-" || patch != "-" else {
+        @stdio.stderr.text.write(
+          "\{args[0]} cannot read both FILE and PATCH.json from stdin\n",
+        )
+        @env.exit(1)
+      }
+      let values = @textproto.Patch::parse(read_input(patch)) catch {
         @textproto.InvalidPatch(message) => {
           @stdio.stderr.text.write("\{input_label(patch)}: \{message}\n")
           @env.exit(1)
         }
         err => raise err
       }
-      @stdio.stdout.text.write(@textproto.set_many(read_input(path), values))
+      let result = @textproto.parse(read_input(path)).apply_patch(values)
+      if args[0] == "preview" {
+        @stdio.stdout.text.write(
+          ToJson::to_json(result.changes).stringify(indent=2) + "\n",
+        )
+      } else {
+        @stdio.stdout.text.write(result.output)
+      }
     }
     ["set", path, field, value] =>
       @stdio.stdout.text.write(
@@ -132,6 +168,7 @@ async fn main {
     }
     @textproto.MissingField(_)
     | @textproto.EditingDisabled
+    | @textproto.PatchConflict(_, _)
     | @textproto.InvalidReplacement(_, _)
     | @textproto.InvalidPatch(_) as err => {
       @stdio.stderr.text.write("\{input_label(args[1])}: \{err}\n")

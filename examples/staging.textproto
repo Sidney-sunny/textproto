@@ -1,0 +1,13 @@
+# Desired staging values
+server {
+  host: "gateway"
+  port: 8080
+}
+server {
+  host: "staging"
+  port: 9443
+}
+labels: [
+  "local",
+  "qa"
+]

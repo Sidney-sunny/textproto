@@ -1,0 +1,6 @@
+{
+  "server[0].host": { "expect": "\"gateway\"" },
+  "server[1].host": { "expect": "\"canary\"", "string": "staging" },
+  "server[1].port": { "expect": "8081", "value": "9443" },
+  "labels[1]": { "expect": "\"dev\"", "string": "qa" }
+}
