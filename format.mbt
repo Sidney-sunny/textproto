@@ -40,9 +40,20 @@ priv struct Span {
   line : Int32
   start : Int32
   end : Int32
+  literal : String
   gaps : Array[(Int32, Int32)]
   // Number of preserved comment gaps to write before the replacement.
   gaps_before : Int32
+}
+
+///|
+/// A preorder description of the tree. Scalar paths alone cannot distinguish
+/// a repeated field from a list with matching indices, or see empty messages.
+#derive(Eq)
+priv enum NodeShape {
+  Scalar(Int32, String)
+  Message(Int32, String)
+  List(Int32, String)
 }
 
 ///|
@@ -53,6 +64,7 @@ priv struct Parser {
   formatting : Bool
   lines : Array[String]
   scalars : Array[(FieldPath, Span)]
+  shape : Array[(NodeShape, Int32)]
 }
 
 ///|
@@ -60,7 +72,15 @@ fn Parser::new(
   input : Array[Char],
   formatting~ : Bool = false,
 ) -> Parser raise SyntaxError {
-  { input, tokens: lex(input), cursor: 0, formatting, lines: [], scalars: [], }
+  {
+    input,
+    tokens: lex(input),
+    cursor: 0,
+    formatting,
+    lines: [],
+    scalars: [],
+    shape: [],
+  }
 }
 
 ///|
@@ -238,7 +258,12 @@ fn Parser::consume_scalar(self : Parser) -> Unit raise SyntaxError {
 }
 
 ///|
-fn Parser::scalar_text(self : Parser, start : Int32, indent : String) -> String {
+fn Parser::scalar_text(
+  self : Parser,
+  start : Int32,
+  indent : String,
+  comments~ : Bool,
+) -> String {
   let first = self.tokens[start]
   if self.cursor == start + 1 {
     return first.text
@@ -246,10 +271,13 @@ fn Parser::scalar_text(self : Parser, start : Int32, indent : String) -> String 
   let output = StringBuilder()
   output.write_string(first.text)
   let continuation = "\n" + indent + "  "
+  let mut previous = first
   for i in (start + 1)..<self.cursor {
-    let previous = self.tokens[i - 1]
     let token = self.tokens[i]
     if token.kind is Comment {
+      if !comments {
+        continue
+      }
       output.write_string(
         if previous.line == token.line {
           "  "
@@ -266,6 +294,7 @@ fn Parser::scalar_text(self : Parser, start : Int32, indent : String) -> String 
       }
       output.write_string(token.text)
     }
+    previous = token
   }
   output.to_string()
 }
@@ -301,6 +330,7 @@ fn Parser::scalar_span(self : Parser, start : Int32) -> Span {
     line: first.line,
     start: first.start,
     end: self.tokens[last].end,
+    literal: self.scalar_text(start, "", comments=false),
     gaps,
     gaps_before: anchor.unwrap_or(gaps.length()),
   }
@@ -397,6 +427,18 @@ fn Parser::value(
   guard depth < 96 else { raise self.error("nesting limit exceeded") }
   let indent = "  ".repeat(depth)
   let open = self.next_text()
+  if !self.formatting && self.cursor < self.tokens.length() {
+    let name = match path {
+      Key(_, name, _, _) => name
+      _ => "" // A list element has no field name.
+    }
+    let node : NodeShape = match open {
+      "{" | "<" => Message(depth, name)
+      "[" => List(depth, name)
+      _ => Scalar(depth, name)
+    }
+    self.shape.push((node, self.tokens[self.cursor].line))
+  }
   if open == "{" || open == "<" {
     self.cursor += 1
     let close = if open == "{" { "}" } else { ">" }
@@ -437,7 +479,7 @@ fn Parser::value(
     let start = self.cursor
     self.consume_scalar()
     if self.formatting {
-      self.emit(indent, lead, self.scalar_text(start, indent))
+      self.emit(indent, lead, self.scalar_text(start, indent, comments=true))
     } else {
       self.scalars.push((path, self.scalar_span(start)))
     }

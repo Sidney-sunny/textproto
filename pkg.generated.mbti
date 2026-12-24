@@ -6,7 +6,11 @@ import {
 }
 
 // Values
+pub fn apply_patch(String, String) -> PatchResult raise
+
 pub fn check(String) -> Position? raise SyntaxError
+
+pub fn diff(String, String) -> Patch? raise
 
 pub fn fields(String) -> Array[Field] raise SyntaxError
 
@@ -35,13 +39,28 @@ pub(all) suberror EditError {
 }
 pub impl Show for EditError
 
+pub(all) suberror PatchConflict {
+  PatchConflict(String, Int32)
+}
+pub impl Show for PatchConflict
+
 pub(all) suberror SyntaxError {
   SyntaxError(Position, String)
 }
 pub impl Show for SyntaxError
 
 // Types and methods
+#derive(@json.ToJson)
+pub struct Change {
+  path : String
+  line : Int32
+  before : String
+  after : String
+}
+
 type Document
+pub fn Document::apply_patch(Self, Patch) -> PatchResult raise
+pub fn Document::diff(Self, Self) -> Patch? raise EditError
 pub fn Document::fields(Self) -> Array[Field]
 pub fn Document::get_scalar(Self, String) -> String raise EditError
 pub fn Document::set_many(Self, Map[String, String]) -> String raise EditError
@@ -51,6 +70,15 @@ pub struct Field {
   path : String
   literal : String
   line : Int32
+}
+
+type Patch
+pub fn Patch::parse(String) -> Self raise EditError
+pub impl @json.ToJson for Patch
+
+pub struct PatchResult {
+  output : String
+  changes : Array[Change]
 }
 
 #derive(Eq, @json.ToJson)

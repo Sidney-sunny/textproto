@@ -8,11 +8,29 @@ pub struct Field {
 }
 
 ///|
+/// One changed literal, identified by its original path and source line.
+#derive(ToJson)
+pub struct Change {
+  path : String
+  line : Int32
+  before : String
+  after : String
+}
+
+///|
+/// A validated edit and its preview, produced from the same source snapshot.
+pub struct PatchResult {
+  output : String
+  changes : Array[Change]
+}
+
+///|
 /// An immutable snapshot indexed by scalar path. Methods always refer to
 /// this source, even after returning an edited string.
 struct Document {
   input : Array[Char]
   index : Map[String, Span]
+  shape : Array[(NodeShape, Int32)]
   editing_disabled : Bool
 }
 
@@ -26,7 +44,7 @@ pub fn parse(source : String) -> Document raise SyntaxError {
   for (path, span) in parser.scalars {
     index[path.render()] = span
   }
-  { input, index, editing_disabled: disabled(source), }
+  { input, index, shape: parser.shape, editing_disabled: disabled(source), }
 }
 
 ///|
@@ -77,6 +95,40 @@ pub fn Document::set_many(
   guard !replacements.is_empty() else {
     raise InvalidPatch("provide at least one replacement")
   }
+  self.replace(replacements, None)
+}
+
+///|
+/// Check all preconditions before editing. Missing fields and failed
+/// expectations never produce a partial preview or result.
+pub fn Document::apply_patch(
+  self : Document,
+  patch : Patch,
+) -> PatchResult raise {
+  guard !self.editing_disabled else { raise EditingDisabled }
+  for path, expected in patch.expected {
+    if self.get_scalar(path) != expected {
+      raise PatchConflict(path, self.index[path].line)
+    }
+  }
+  let changes = []
+  let output = self.replace(patch.replacements, Some(changes))
+  { output, changes, }
+}
+
+///|
+/// Apply a JSON patch to a TextProto source string.
+pub fn apply_patch(source : String, patch : String) -> PatchResult raise {
+  guard !disabled(source) else { raise EditingDisabled }
+  parse(source).apply_patch(Patch::parse(patch))
+}
+
+///|
+fn Document::replace(
+  self : Document,
+  replacements : Map[String, String],
+  changes : Array[Change]?,
+) -> String raise EditError {
   let edits = []
   for path, value in replacements {
     guard self.index.get(path) is Some(span) else { raise MissingField(path) }
@@ -93,12 +145,18 @@ pub fn Document::set_many(
         path, "replacement would merge with the next field",
       )
     }
-    edits.push((span, clean))
+    edits.push((span, clean, path))
   }
   edits.sort_by_key(fn(edit) { edit.0.start })
   let output = StringBuilder()
   let mut offset = 0
-  for (span, clean) in edits {
+  for (span, clean, path) in edits {
+    if changes is Some(rows) {
+      let before = String::from_array(self.input[span.start:span.end])
+      if before != clean {
+        rows.push({ path, line: span.line, before, after: clean, })
+      }
+    }
     output.write_string(String::from_array(self.input[offset:span.start]))
     for gap in span.gaps[:span.gaps_before] {
       output.write_string(String::from_array(self.input[gap.0:gap.1]))

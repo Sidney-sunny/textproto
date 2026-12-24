@@ -21,20 +21,24 @@ pub impl Show for EditError with fn output(self, logger) {
 }
 
 ///|
-/// Decode the CLI's set-many JSON object, rejecting duplicate decoded keys.
-/// set_many validates the paths and TextProto literals against the document.
-pub fn parse_patch(text : String) -> Map[String, String] raise EditError {
+fn patch_object(text : String) -> Map[String, Json] raise EditError {
   let patch = @json.parse(text, reject_duplicate_keys=true) catch {
     err => raise InvalidPatch("\{err}")
   }
   guard patch is Object(obj) else {
-    raise InvalidPatch(
-      "expected a JSON object mapping field paths to literal strings",
-    )
+    raise InvalidPatch("expected a JSON object keyed by scalar paths")
   }
   guard !obj.is_empty() else {
-    raise InvalidPatch("provide at least one replacement")
+    raise InvalidPatch("provide at least one patch entry")
   }
+  obj
+}
+
+///|
+/// Decode a literal-only patch. Use Patch::parse for objects with conditions
+/// or plain text. Never discard a condition when returning a map.
+pub fn parse_patch(text : String) -> Map[String, String] raise EditError {
+  let obj = patch_object(text)
   let values = Map([])
   for path, literal in obj {
     guard literal is String(value) else {
@@ -45,6 +49,83 @@ pub fn parse_patch(text : String) -> Map[String, String] raise EditError {
     values[path] = value
   }
   values
+}
+
+///|
+/// A JSON patch with optional exact source-literal conditions. Neither map
+/// is exposed, so an already checked condition cannot be dropped by a caller.
+struct Patch {
+  expected : Map[String, String]
+  replacements : Map[String, String]
+}
+
+///|
+/// Accept a literal string or an object with expect, value and string keys.
+/// An expect-only entry checks a path without writing it.
+pub fn Patch::parse(text : String) -> Patch raise EditError {
+  let expected = Map([])
+  let replacements = Map([])
+  for path, entry in patch_object(text) {
+    match entry {
+      String(literal) => replacements[path] = literal
+      Object(options) => {
+        guard !options.is_empty() else {
+          raise InvalidPatch("\{path}: empty patch entry")
+        }
+        guard !(options.contains("value") && options.contains("string")) else {
+          raise InvalidPatch("\{path}: choose either value or string")
+        }
+        for key, operand in options {
+          guard operand is String(value) else {
+            raise InvalidPatch("\{path}: \{key} must be a JSON string")
+          }
+          match key {
+            "expect" => expected[path] = value
+            "value" => replacements[path] = value
+            "string" => replacements[path] = quote_string(value)
+            _ => raise InvalidPatch("\{path}: unknown patch key \{key}")
+          }
+        }
+      }
+      _ =>
+        raise InvalidPatch(
+          "\{path}: expected a literal string or a patch object",
+        )
+    }
+  }
+  { expected, replacements, }
+}
+
+///|
+/// Serialize a patch with plain text converted to quoted TextProto literals.
+pub impl ToJson for Patch with fn to_json(self) {
+  let result = Map([])
+  for path, old in self.expected {
+    let entry = Map([("expect", Json::string(old))])
+    if self.replacements.get(path) is Some(value) {
+      entry["value"] = Json::string(value)
+    }
+    result[path] = Json::object(entry)
+  }
+  for path, value in self.replacements {
+    if !self.expected.contains(path) {
+      result[path] = Json::string(value)
+    }
+  }
+  Json::object(result)
+}
+
+///|
+/// The expected literal did not match at this path and one-based source line.
+/// Keep both the actual and expected values out of error messages.
+pub(all) suberror PatchConflict {
+  PatchConflict(String, Int32)
+}
+
+///|
+pub impl Show for PatchConflict with fn output(self, logger) {
+  let PatchConflict(path, line) = self
+  logger <+ "line \{line}: \{path}: expected literal does not match"
 }
 
 ///|
